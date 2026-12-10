@@ -734,11 +734,12 @@ def train_dinov2(args):
 
     all_param_groups = backbone_params + classhead_params + patchhead_params
 
+    _use_fused_adamw = torch.cuda.is_available()
     if auto_gate_active:
         optimizer_student = utils.StableAdamW(all_param_groups, betas=(0.9, 0.95))
         print(f"Using StableAdamW (betas=(0.9, 0.95)). Source: Virchow2G Section 6.")
     else:
-        optimizer_student = torch.optim.AdamW(all_param_groups)
+        optimizer_student = torch.optim.AdamW(all_param_groups, fused=_use_fused_adamw)
 
     if utils.is_main_process():
         print(f"\n=== Layer-wise LR Decay (rate={args.lr_decay_rate}) ===")
@@ -754,6 +755,7 @@ def train_dinov2(args):
             prototype_bank.module.parameters(),
             betas=(0.9, 0.95),
             weight_decay=0.0,
+            fused=_use_fused_adamw,
         )
         print(f"Created optimizers (including prototype optimizer)")
     else:
@@ -766,6 +768,7 @@ def train_dinov2(args):
             repr_protos.parameters(),
             lr=args.typicality_repr_lr,
             weight_decay=0.0,
+            fused=_use_fused_adamw,
         )
         print(f"Created R optimizer (lr={args.typicality_repr_lr}, no weight decay)")
 
@@ -1845,7 +1848,7 @@ def train_dinov2(args):
             student.sync_grads()                     # hand-rolled DP: reduce BEFORE clip/step
 
             if args.clip_grad:
-                utils.clip_gradients(student, args.clip_grad)
+                utils.clip_gradients(student, args.clip_grad, return_norms=False)
             utils.cancel_gradients_last_layer(current_iteration, student.module.classhead, args.freeze_last_layer_iters)
             utils.cancel_gradients_last_layer(current_iteration, student.module.patchhead, args.freeze_last_layer_iters)
 
@@ -1864,7 +1867,7 @@ def train_dinov2(args):
             student.sync_grads()                     # reduce unscaled grads BEFORE clip/step
 
             if args.clip_grad:
-                utils.clip_gradients(student, args.clip_grad)
+                utils.clip_gradients(student, args.clip_grad, return_norms=False)
             utils.cancel_gradients_last_layer(current_iteration, student.module.classhead, args.freeze_last_layer_iters)
             utils.cancel_gradients_last_layer(current_iteration, student.module.patchhead, args.freeze_last_layer_iters)
 
@@ -1882,19 +1885,27 @@ def train_dinov2(args):
 
         # ========== EMA update teacher ==========
         with torch.no_grad():
-            m = momentum_schedule[current_iteration]
-
-            for param_q, param_k in zip(student.module.backbone.parameters(),
-                                    teacher_without_ddp.backbone.parameters()):
-                param_k.data.mul_(m).add_((1 - m) * param_q.detach().data)
-
-            for param_q, param_k in zip(student.module.classhead.parameters(),
-                                    teacher_without_ddp.classhead.parameters()):
-                param_k.data.mul_(m).add_((1 - m) * param_q.detach().data)
-
-            for param_q, param_k in zip(student.module.patchhead.parameters(),
-                                    teacher_without_ddp.patchhead.parameters()):
-                param_k.data.mul_(m).add_((1 - m) * param_q.detach().data)
+            m = float(momentum_schedule[current_iteration])
+            if '_ema_s_params' not in locals():
+                _ema_s_params = [
+                    p.detach().data for p in (
+                        list(student.module.backbone.parameters()) +
+                        list(student.module.classhead.parameters()) +
+                        list(student.module.patchhead.parameters())
+                    )
+                ]
+                _ema_t_params = [
+                    p.data for p in (
+                        list(teacher_without_ddp.backbone.parameters()) +
+                        list(teacher_without_ddp.classhead.parameters()) +
+                        list(teacher_without_ddp.patchhead.parameters())
+                    )
+                ]
+            if _ema_t_params and _ema_t_params[0].is_cuda:
+                torch._foreach_lerp_(_ema_t_params, _ema_s_params, 1.0 - m)
+            else:
+                for param_q, param_k in zip(_ema_s_params, _ema_t_params):
+                    param_k.mul_(m).add_((1.0 - m) * param_q)
 
         # ========== Clean cache periodically ==========
         if current_iteration % 100 == 0:

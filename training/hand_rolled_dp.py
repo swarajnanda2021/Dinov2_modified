@@ -48,6 +48,7 @@ class HandRolledDP(nn.Module):
         self.module = module                      # registered submodule -> .parameters() works
         # stable param order, shared by every rank (identical model construction)
         self._params = list(module.parameters())
+        self._flat_cache = None  # lazily populated on first sync_grads()
         if broadcast and _dist_on():
             for p in self._params:
                 dist.broadcast(p.data, src=0)
@@ -61,6 +62,32 @@ class HandRolledDP(nn.Module):
         # DDP-only optimization; no-op here (kept so existing call sites don't break).
         pass
 
+    def _ensure_flat_cache(self, params):
+        """Lazily allocate persistent flat comm buffers + pre-sliced views per dtype."""
+        dev = params[0].device
+        n_params = len(params)
+        by_dtype = {}
+        for idx, p in enumerate(params):
+            by_dtype.setdefault(p.dtype, []).append((idx, p))
+
+        # Piggyback the small float32 presence vector onto the float32 flat buffer
+        # when one exists, eliminating an entire extra NCCL all_reduce per step.
+        piggyback_fp32 = (torch.float32 in by_dtype)
+        buckets = []
+        for dtype, items in by_dtype.items():
+            total_elems = sum(p.numel() for _, p in items)
+            extra = n_params if (piggyback_fp32 and dtype == torch.float32) else 0
+            buf = torch.empty(total_elems + extra, dtype=dtype, device=dev)
+            views = []
+            offset = 0
+            for _, p in items:
+                n = p.numel()
+                views.append(buf[offset:offset + n].view_as(p))
+                offset += n
+            buckets.append((dtype, items, buf, total_elems, views, extra > 0))
+        present_buf = None if piggyback_fp32 else torch.empty(n_params, dtype=torch.float32, device=dev)
+        self._flat_cache = (dev, buckets, present_buf)
+
     @torch.no_grad()
     def sync_grads(self):
         """All-reduce (average) gradients across ranks. Call AFTER backward() and
@@ -69,30 +96,47 @@ class HandRolledDP(nn.Module):
             return
         world = dist.get_world_size()
         params = self._params
+        if not params:
+            return
         dev = params[0].device
 
-        # (1) presence mask: did ANY rank produce a grad for param i?
-        present = torch.tensor([0.0 if p.grad is None else 1.0 for p in params], device=dev)
-        dist.all_reduce(present, op=dist.ReduceOp.SUM)
+        if self._flat_cache is None or self._flat_cache[0] != dev:
+            self._ensure_flat_cache(params)
+        _, buckets, standalone_present = self._flat_cache
 
-        # (2) every rank must fill its slot so the flat buffers align across ranks
+        # (1) presence flags on host (cheap Python scan, 0 GPU syncs) + zero-fill None grads
+        present_flags = [0.0 if p.grad is None else 1.0 for p in params]
         for p in params:
             if p.grad is None:
                 p.grad = torch.zeros_like(p)
 
-        # (3) ONE bucketed all-reduce per dtype (SUM then /world)
-        by_dtype = {}
-        for p in params:
-            by_dtype.setdefault(p.grad.dtype, []).append(p.grad)
-        for grads in by_dtype.values():
-            flat = _flatten_dense_tensors(grads)
-            dist.all_reduce(flat, op=dist.ReduceOp.SUM)
-            flat /= world
-            for g, s in zip(grads, _unflatten_dense_tensors(flat, grads)):
-                g.copy_(s)
+        # (2) ONE bucketed all-reduce per dtype using persistent flat buffer + _foreach_copy_
+        present_tensor = None
+        for dtype, items, buf, total_elems, views, has_present in buckets:
+            grads = [p.grad for _, p in items]
+            # Fast path when grad dtypes match param dtypes (always true in standard training)
+            if all(g.dtype == dtype for g in grads):
+                torch._foreach_copy_(views, grads)
+                if has_present:
+                    buf[total_elems:].copy_(torch.tensor(present_flags, dtype=torch.float32, device=dev))
+                dist.all_reduce(buf, op=dist.ReduceOp.SUM)
+                if has_present:
+                    present_tensor = buf[total_elems:]
+                buf[:total_elems].div_(world)
+                torch._foreach_copy_(grads, views)
+            else:
+                flat = _flatten_dense_tensors(grads)
+                dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+                flat.div_(world)
+                torch._foreach_copy_(grads, _unflatten_dense_tensors(flat, grads))
 
-        # (4) DDP parity: globally-unused params -> None (skip weight-decay / Adam drift)
-        present_list = present.tolist()
+        if present_tensor is None:
+            standalone_present.copy_(torch.tensor(present_flags, dtype=torch.float32, device=dev))
+            dist.all_reduce(standalone_present, op=dist.ReduceOp.SUM)
+            present_tensor = standalone_present
+
+        # (3) DDP parity: globally-unused params -> None (skip weight-decay / Adam drift)
+        present_list = present_tensor.tolist()
         for pr, p in zip(present_list, params):
             if pr == 0.0:
                 p.grad = None

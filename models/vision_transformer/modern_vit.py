@@ -17,6 +17,13 @@ from xformers.ops import fmha
 
 from timm.models._manipulate import checkpoint_seq
 
+try:
+    from .triton_kernels import fast_layer_norm as _triton_fast_ln
+    from .triton_kernels import fused_layerscale_residual_add as _triton_layerscale_res
+except Exception:
+    _triton_fast_ln = None
+    _triton_layerscale_res = None
+
 # Cache for attention bias to avoid recomputation
 attn_bias_cache = {}
 
@@ -241,8 +248,11 @@ class TransformerBlock(nn.Module):
             self.q_norm = nn.Identity()
             self.k_norm = nn.Identity()
         
+        self.drop_path_prob = float(drop_path)
         self.drop_path = nn.Identity() if drop_path == 0. else DropPath(drop_path)
         self.norm2 = norm_layer(dim)
+        self._use_triton_ln = isinstance(self.norm1, nn.LayerNorm) and isinstance(self.norm2, nn.LayerNorm)
+        self._use_triton_qknorm = isinstance(self.q_norm, nn.LayerNorm) and isinstance(self.k_norm, nn.LayerNorm)
         
         mlp_layer = mlp_layer or SwiGLUFFNFused
         mlp_hidden_dim = int(dim * mlp_ratio)
@@ -268,18 +278,29 @@ class TransformerBlock(nn.Module):
             x: Either [B,N,D] for regular or [1,total_tokens,D] for packed
             attn_bias: None for regular, BlockDiagonalMask for packed
         """
+        use_triton = torch.is_grad_enabled() and x.is_cuda
         shortcut = x
-        x = self.norm1(x)
+        if use_triton and _triton_fast_ln is not None and self._use_triton_ln:
+            x = _triton_fast_ln(x, self.norm1, out_bf16=False)
+        else:
+            x = self.norm1(x)
         
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
         
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-        
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+        if use_triton and _triton_fast_ln is not None and self._use_triton_qknorm:
+            out_bf16 = (v.dtype == torch.bfloat16)
+            q = _triton_fast_ln(q, self.q_norm, out_bf16=out_bf16)
+            k = _triton_fast_ln(k, self.k_norm, out_bf16=out_bf16)
+            if not out_bf16:
+                q = q.to(v.dtype)
+                k = k.to(v.dtype)
+        else:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
         
         x = xops.memory_efficient_attention(
             q, k, v,
@@ -292,14 +313,26 @@ class TransformerBlock(nn.Module):
         x = self.proj_drop(x)
         
         if self.gamma_1 is not None:
-            x = shortcut + self.drop_path(self.gamma_1 * x)
+            if use_triton and _triton_layerscale_res is not None:
+                x = _triton_layerscale_res(shortcut, x, self.gamma_1, self.drop_path_prob, self.training)
+            else:
+                x = shortcut + self.drop_path(self.gamma_1 * x)
         else:
             x = shortcut + self.drop_path(x)
         
-        if self.gamma_2 is not None:
-            x = x + self.drop_path(self.gamma_2 * self.mlp(self.norm2(x)))
+        if use_triton and _triton_fast_ln is not None and self._use_triton_ln:
+            x_norm2 = _triton_fast_ln(x, self.norm2, out_bf16=False)
         else:
-            x = x + self.drop_path(self.mlp(self.norm2(x)))
+            x_norm2 = self.norm2(x)
+        mlp_out = self.mlp(x_norm2)
+
+        if self.gamma_2 is not None:
+            if use_triton and _triton_layerscale_res is not None:
+                x = _triton_layerscale_res(x, mlp_out, self.gamma_2, self.drop_path_prob, self.training)
+            else:
+                x = x + self.drop_path(self.gamma_2 * mlp_out)
+        else:
+            x = x + self.drop_path(mlp_out)
         
         return x
 
@@ -375,6 +408,7 @@ class VisionTransformer(nn.Module):
         )
 
         self.grad_checkpointing = False
+        self.grad_checkpoint_blocks = None
         
         if isinstance(img_size, tuple):
             num_patches = (img_size[0] // patch_size) * (img_size[1] // patch_size)
@@ -469,8 +503,9 @@ class VisionTransformer(nn.Module):
         return {"pos_embed", "cls_token", "register_tokens", "mask_token"}
     
     @torch.jit.ignore
-    def set_grad_checkpointing(self, enable=True):
+    def set_grad_checkpointing(self, enable=True, num_blocks=None):
         self.grad_checkpointing = enable
+        self.grad_checkpoint_blocks = num_blocks
 
     def interpolate_pos_embed(self, x, h, w):
         """Interpolate position embeddings for different image sizes."""
@@ -589,26 +624,33 @@ class VisionTransformer(nn.Module):
                 x_prep = self.prepare_tokens(img)
             x_packed.append(x_prep)
 
-        if self.grad_checkpointing and not torch.jit.is_scripting():
-            # Checkpoint-friendly version
-            for blk in self.blocks:
-                attn_bias, x_cat = get_attn_bias_and_cat(x_packed)
-                x_cat = torch.utils.checkpoint.checkpoint(
-                    blk,
-                    x_cat,
-                    attn_bias,
-                    use_reentrant=False
-                )
-                x_packed = attn_bias.split(x_cat)
+        attn_bias, x_cat = get_attn_bias_and_cat(x_packed)
+        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled() and not torch.jit.is_scripting()
+        if use_ckpt:
+            # Checkpoint-friendly version (supports selective checkpointing of first n_ckpt blocks)
+            n_ckpt = len(self.blocks) if self.grad_checkpoint_blocks is None else int(self.grad_checkpoint_blocks)
+            for idx, blk in enumerate(self.blocks):
+                if idx < n_ckpt:
+                    x_cat = torch.utils.checkpoint.checkpoint(
+                        blk,
+                        x_cat,
+                        attn_bias,
+                        use_reentrant=False
+                    )
+                else:
+                    x_cat = blk(x_cat, attn_bias=attn_bias)
         else:
             for blk in self.blocks:
-                attn_bias, x_cat = get_attn_bias_and_cat(x_packed)
                 x_cat = blk(x_cat, attn_bias=attn_bias)
-                x_packed = attn_bias.split(x_cat)
+
+        if torch.is_grad_enabled() and _triton_fast_ln is not None and isinstance(self.norm, nn.LayerNorm) and x_cat.is_cuda:
+            x_cat = _triton_fast_ln(x_cat, self.norm, out_bf16=False)
+        else:
+            x_cat = self.norm(x_cat)
+        x_packed = attn_bias.split(x_cat)
 
         outputs = []
-        for x, masks in zip(x_packed, masks_list):
-            x_norm = self.norm(x)
+        for x_norm, masks in zip(x_packed, masks_list):
             outputs.append({
                 "clstoken": x_norm[:, 0],
                 "regtokens": x_norm[:, 1:self.numregisters+1],
@@ -652,7 +694,7 @@ class VisionTransformer(nn.Module):
             x = self.patch_drop(x)
             x = self.norm_pre(x)
             
-            if self.grad_checkpointing and not torch.jit.is_scripting():
+            if self.grad_checkpointing and torch.is_grad_enabled() and not torch.jit.is_scripting():
                 x = checkpoint_seq(self.blocks, x)
             else:
                 for blk in self.blocks:

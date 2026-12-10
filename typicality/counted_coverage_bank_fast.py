@@ -95,6 +95,7 @@ tie-break would have to be reproduced exactly by a batched solve.  Not worth
 the equivalence risk for <1 ms/step amortised.
 """
 
+import ctypes
 import os
 import sys
 
@@ -108,12 +109,65 @@ if _REPO not in sys.path:
 from .counted_coverage_bank import (  # noqa: E402
     CountedCoverageBank, _argmin_lowest, _argmax_lowest,
 )
+try:
+    from ._fast_bank_ext import get_bank_update_fn as _get_bank_update_fn
+except Exception:
+    _get_bank_update_fn = None
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _cdist_l1_kernel(
+        A_T, B_T, OUT,
+        M, N, K,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BM + tl.arange(0, BM)
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        m64 = tl.cast(M, tl.int64)
+        n64 = tl.cast(N, tl.int64)
+        om64 = offs_m.to(tl.int64)
+        on64 = offs_n.to(tl.int64)
+        for k in range(0, K):
+            a = tl.load(A_T + k * m64 + om64, mask=mask_m, other=0.0)
+            b = tl.load(B_T + k * n64 + on64, mask=mask_n, other=0.0)
+            acc += tl.abs(a[:, None] - b[None, :])
+
+        out_ptrs = om64[:, None] * n64 + on64[None, :]
+        tl.store(OUT + out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
+
+    _HAS_TRITON_L1 = True
+except Exception:
+    _HAS_TRITON_L1 = False
 
 _INF = float('inf')
 
 
 def _l1(a, b):
-    """The one and only distance primitive -- identical op to the original."""
+    """Exact left-to-right float32 L1 pairwise distance (shape-invariant & deterministic).
+    Uses a tiled Triton kernel on CUDA float32 (~20-40x faster than PyTorch's un-tiled
+    torch.cdist(..., p=1) scalar kernel on H100 while preserving exact k=0..K-1 order)."""
+    if _HAS_TRITON_L1 and a.is_cuda and b.is_cuda and a.dtype == torch.float32 and b.dtype == torch.float32:
+        M, K = a.shape
+        N = b.shape[0]
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.float32, device=a.device)
+        a_t = a.t().contiguous()
+        b_t = b.t().contiguous()
+        out = torch.empty((M, N), dtype=torch.float32, device=a.device)
+        BM, BN = 64, 64
+        grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
+        _cdist_l1_kernel[grid](a_t, b_t, out, M, N, K, BM=BM, BN=BN, num_warps=4)
+        return out
     return torch.cdist(a, b, p=1)
 
 
@@ -141,7 +195,7 @@ class FastCountedCoverageBank(CountedCoverageBank):
 
     # rows of the gathered batch processed per GPU round-trip.
     # Set to None to fall back to the base-class implementation.
-    _fast_chunk = 256
+    _fast_chunk = 1024
     # candidates processed per GPU round-trip inside _seed_on_miss.
     # Set to None to fall back to the base-class implementation.
     # NOTE: on a *CPU* device the base _seed_on_miss can be faster (its
@@ -149,6 +203,27 @@ class FastCountedCoverageBank(CountedCoverageBank):
     # the base version is one kernel launch + one D2H sync per candidate point,
     # i.e. O(1e5-1e6) syncs per sweep, and this version is the large win.
     _sweep_block = 512
+
+    @torch.no_grad()
+    def _counted_readout(self, s_global):
+        """Identical to CountedCoverageBank._counted_readout, using fast tiled _l1."""
+        ne = self._ne()
+        bank = self.est_b[:ne]
+        D = _l1(s_global, bank)                                           # [B, ne]
+        R_rad = (self.radius_mult * self.s).clamp(min=self.eps)
+        lam = self.est_S[:ne] / (self.est_E[:ne] + self.eps)
+        Kw = self._triweight(D / R_rad)
+        p_hat = (Kw * lam[None, :]).sum(dim=1)
+        med = torch.median(p_hat)
+        if int(self.p_ref_init.item()) == 0:
+            init = med if float(med.item()) > 0.0 else p_hat.mean()
+            if float(init.item()) <= 0.0:
+                init = p_hat.new_tensor(self.eps)
+            self.p_ref.copy_(init)
+            self.p_ref_init.fill_(1)
+        else:
+            self.p_ref.mul_(0.999).add_(0.001 * med)
+        return p_hat
 
     # ------------------------------------------------------------ update loop
     @torch.no_grad()
@@ -160,20 +235,23 @@ class FastCountedCoverageBank(CountedCoverageBank):
             return
         M = self.M
         cap = self.reserve_cap
+        cap_stride = max(cap, 1)
+        K_prime = int(self.K_prime)
         eps = self.eps
+        eps32 = np.float32(eps)
         s = float(self.s.item())
         dev = self.est_b.device
         C = int(self._fast_chunk)
 
         # ---- host mirrors of everything the loop mutates -------------------
-        est_S_t = self.est_S.detach().to('cpu').clone()
-        est_E_t = self.est_E.detach().to('cpu').clone()
-        est_age_t = self.est_age.detach().to('cpu').clone()
-        res_b_t = self.res_b.detach().to('cpu').clone()
-        res_S_t = self.res_S.detach().to('cpu').clone()
-        res_E_t = self.res_E.detach().to('cpu').clone()
-        res_age_t = self.res_age.detach().to('cpu').clone()
-        res_hits_t = self.res_hits.detach().to('cpu').clone()
+        est_S_t = self.est_S.detach().to('cpu').clone().contiguous()
+        est_E_t = self.est_E.detach().to('cpu').clone().contiguous()
+        est_age_t = self.est_age.detach().to('cpu').clone().contiguous()
+        res_b_t = self.res_b.detach().to('cpu').clone().contiguous()
+        res_S_t = self.res_S.detach().to('cpu').clone().contiguous()
+        res_E_t = self.res_E.detach().to('cpu').clone().contiguous()
+        res_age_t = self.res_age.detach().to('cpu').clone().contiguous()
+        res_hits_t = self.res_hits.detach().to('cpu').clone().contiguous()
 
         est_S = est_S_t.numpy()
         est_E = est_E_t.numpy()
@@ -187,150 +265,212 @@ class FastCountedCoverageBank(CountedCoverageBank):
         ne = self._ne()
         nr = self._nr()
 
-        n_grad = 0
-        n_admits = 0
-        n_flushed = 0
-        evict_lams = []
-        exit_ages = []
         grad_hits = self.graduation_hits
         n_dirty = 0           # diagnostic only (see _fast_dirty_recomputes)
 
-        pending = {}          # est_b slot -> host row (float32, K')
+        c_fn = _get_bank_update_fn() if _get_bank_update_fn is not None else None
+        use_cpp = (
+            c_fn is not None
+            and est_S.dtype == np.float32
+            and est_E.dtype == np.float32
+            and est_age.dtype == np.int64
+            and res_b.dtype == np.float32
+            and res_age.dtype == np.int64
+            and s_global.dtype == torch.float32
+        )
 
-        def flush_pending():
-            if not pending:
-                return
-            slots = sorted(pending)
-            idx = torch.tensor(slots, dtype=torch.long, device=dev)
-            rows = torch.stack([pending[i] for i in slots]).to(dev)
-            self.est_b.index_copy_(0, idx, rows)
-            pending.clear()
+        if use_cpp:
+            lam_buf = np.empty(M, dtype=np.float32)
+            c_lam_valid = ctypes.c_int32(0)
+            if ne >= M:
+                lam_buf[:] = (est_S_t[:M] / (est_E_t[:M] + eps)).numpy()
+                c_lam_valid.value = 1
 
-        k0 = 0
-        while k0 < B:
-            k1 = min(k0 + C, B)
-            cs = k1 - k0
-            chunk = s_global[k0:k1]
-            chunk_cpu = chunk.detach().to('cpu').clone()
-            chunk_np = chunk_cpu.numpy()
+            c_ne = ctypes.c_int64(ne)
+            c_nr = ctypes.c_int64(nr)
+            c_n_grad = ctypes.c_int64(0)
+            c_n_admits = ctypes.c_int64(0)
+            c_n_flushed = ctypes.c_int64(0)
+            c_n_pend = ctypes.c_int64(0)
 
-            # ---- batched distances for this chunk (3 kernels, 1 sync) ------
-            if ne > 0:
-                De = _l1(chunk, self.est_b[:ne])
-                be_dev = torch.argmin(De, dim=1)
-                de_dev = De.gather(1, be_dev.unsqueeze(1)).squeeze(1)
-                de = de_dev.to('cpu').numpy().astype(np.float64)
-                be = be_dev.to('cpu').numpy().astype(np.int64)
-                del De, be_dev, de_dev
-            else:
-                de = np.full(cs, _INF, dtype=np.float64)
-                be = np.full(cs, -1, dtype=np.int64)
+            slot_to_pend = np.full(M, -1, dtype=np.int32)
+            pend_slots = np.empty(C, dtype=np.int64)
+            pend_rows = np.empty((C, K_prime), dtype=np.float32)
+            evict_buf = np.empty(C, dtype=np.float64)
+            exit_buf = np.empty(C, dtype=np.int64)
+            Dres = np.empty((C, cap_stride), dtype=np.float32)
 
-            Dres = np.empty((cs, max(cap, 1)), dtype=np.float64)
-            if nr > 0:
-                res_dev = res_b_t[:nr].to(dev)
-                Dres[:, :nr] = _l1(chunk, res_dev).to('cpu').numpy().astype(np.float64)
-                del res_dev
+            evict_lams = []
+            exit_ages = []
 
-            G = _l1(chunk, chunk).to('cpu').numpy().astype(np.float64)
+            c_i32_p = ctypes.POINTER(ctypes.c_int32)
+            c_i64_p = ctypes.POINTER(ctypes.c_int64)
+            c_f32_p = ctypes.POINTER(ctypes.c_float)
+            c_f64_p = ctypes.POINTER(ctypes.c_double)
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
 
-            dirty = np.zeros(cs, dtype=bool)
-
-            # ---- fold a new/overwritten established column into (de, be) ---
-            def apply_est_col(t, slot, col):
-                lo = t + 1
-                if lo >= cs:
+            def flush_pending_cpp():
+                npend = c_n_pend.value
+                if npend == 0:
                     return
-                d = col[lo:]
-                cur = de[lo:]
-                cb = be[lo:]
-                upd = (d < cur) | ((d == cur) & (slot <= cb))
-                nd = (cb == slot) & (d > cur)
-                de[lo:] = np.where(upd, d, cur)
-                be[lo:] = np.where(upd, slot, cb)
-                if nd.any():
-                    dirty[lo:] |= nd
+                slots_slice = pend_slots[:npend]
+                idx = torch.from_numpy(slots_slice).to(dev, non_blocking=False)
+                rows = torch.from_numpy(pend_rows[:npend]).to(dev, non_blocking=False)
+                self.est_b.index_copy_(0, idx, rows)
+                slot_to_pend[slots_slice] = -1
+                c_n_pend.value = 0
 
-            # ------------------------------------------------ the exact loop
-            for t in range(cs):
-                if ne == 0 and nr == 0:
-                    # _seed_established
-                    slot = ne
-                    pending[slot] = chunk_cpu[t].clone()
-                    est_S[slot] = 0.0
-                    est_E[slot] = 0.0
-                    est_age[slot] = 0
-                    ne += 1
-                    n_admits += 1
-                    apply_est_col(t, slot, G[:, t])
-                    continue
+            k0 = 0
+            while k0 < B:
+                k1 = min(k0 + C, B)
+                cs = k1 - k0
+                chunk = s_global[k0:k1]
+                chunk_np = np.ascontiguousarray(chunk.detach().to('cpu').numpy(), dtype=np.float32)
 
-                if dirty[t]:
-                    # rare: this row's cached argmin slot was evicted underneath it
-                    n_dirty += 1
-                    flush_pending()
-                    d1 = _l1(chunk[t:t + 1], self.est_b[:ne])[0]
-                    bi = _argmin_lowest(d1)
-                    be[t] = bi
-                    de[t] = float(d1[bi].item())
-                    dirty[t] = False
+                ne_cur = c_ne.value
+                nr_cur = c_nr.value
+                if ne_cur > 0:
+                    De = _l1(chunk, self.est_b[:ne_cur])
+                    be_dev = torch.argmin(De, dim=1)
+                    de_dev = De.gather(1, be_dev.unsqueeze(1)).squeeze(1)
+                    de = np.ascontiguousarray(de_dev.to('cpu').numpy(), dtype=np.float32)
+                    be = np.ascontiguousarray(be_dev.to('cpu').numpy(), dtype=np.int64)
+                    del De, be_dev, de_dev
+                else:
+                    de = np.full(cs, np.float32(_INF), dtype=np.float32)
+                    be = np.full(cs, -1, dtype=np.int64)
 
-                dist_est = de[t]
-                best_est = int(be[t])
+                Dres_view = Dres[:cs]
+                if nr_cur > 0:
+                    res_dev = res_b_t[:nr_cur].to(dev)
+                    Dres_view[:, :nr_cur] = _l1(chunk, res_dev).to('cpu').numpy()
+                    del res_dev
+
+                G = np.ascontiguousarray(_l1(chunk, chunk).to('cpu').numpy(), dtype=np.float32)
+                dirty = np.zeros(cs, dtype=np.uint8)
+
+                c_n_evict = ctypes.c_int64(0)
+                c_n_exit = ctypes.c_int64(0)
+                t_pos = 0
+                while t_pos < cs:
+                    t_pos = c_fn(
+                        t_pos, cs, M, cap, cap_stride, K_prime, grad_hits,
+                        s, float(eps32),
+                        ctypes.byref(c_ne), ctypes.byref(c_nr),
+                        est_S.ctypes.data_as(c_f32_p),
+                        est_E.ctypes.data_as(c_f32_p),
+                        est_age.ctypes.data_as(c_i64_p),
+                        lam_buf.ctypes.data_as(c_f32_p),
+                        ctypes.byref(c_lam_valid),
+                        res_b.ctypes.data_as(c_f32_p),
+                        res_S.ctypes.data_as(c_f32_p),
+                        res_E.ctypes.data_as(c_f32_p),
+                        res_age.ctypes.data_as(c_i64_p),
+                        res_hits.ctypes.data_as(c_f32_p),
+                        chunk_np.ctypes.data_as(c_f32_p),
+                        de.ctypes.data_as(c_f32_p),
+                        be.ctypes.data_as(c_i64_p),
+                        dirty.ctypes.data_as(c_u8_p),
+                        Dres_view.ctypes.data_as(c_f32_p),
+                        G.ctypes.data_as(c_f32_p),
+                        slot_to_pend.ctypes.data_as(c_i32_p),
+                        pend_slots.ctypes.data_as(c_i64_p),
+                        pend_rows.ctypes.data_as(c_f32_p),
+                        ctypes.byref(c_n_pend),
+                        ctypes.byref(c_n_grad),
+                        ctypes.byref(c_n_admits),
+                        ctypes.byref(c_n_flushed),
+                        evict_buf.ctypes.data_as(c_f64_p),
+                        ctypes.byref(c_n_evict),
+                        exit_buf.ctypes.data_as(c_i64_p),
+                        ctypes.byref(c_n_exit),
+                    )
+                    if t_pos < cs:
+                        # rare: this row's cached argmin slot was evicted underneath it
+                        n_dirty += 1
+                        flush_pending_cpp()
+                        d1 = _l1(chunk[t_pos:t_pos + 1], self.est_b[:c_ne.value])[0]
+                        bi = _argmin_lowest(d1)
+                        be[t_pos] = bi
+                        de[t_pos] = np.float32(d1[bi].item())
+                        dirty[t_pos] = 0
+
+                if c_n_evict.value:
+                    evict_lams.extend(evict_buf[:c_n_evict.value].tolist())
+                if c_n_exit.value:
+                    exit_ages.extend(exit_buf[:c_n_exit.value].tolist())
+                flush_pending_cpp()
+                k0 = k1
+
+            ne = c_ne.value
+            nr = c_nr.value
+            n_grad = c_n_grad.value
+            n_admits = c_n_admits.value
+            n_flushed = c_n_flushed.value
+        else:
+            # Pure-Python fallback (e.g. if g++ is unavailable)
+            lam_np = (est_S_t[:M] / (est_E_t[:M] + eps)).numpy().copy() if ne >= M else None
+            n_grad = 0
+            n_admits = 0
+            n_flushed = 0
+            evict_lams = []
+            exit_ages = []
+            pending = {}
+
+            def flush_pending():
+                if not pending:
+                    return
+                slots = sorted(pending)
+                idx = torch.tensor(slots, dtype=torch.long, device=dev)
+                rows = torch.stack([pending[i] for i in slots]).to(dev)
+                self.est_b.index_copy_(0, idx, rows)
+                pending.clear()
+
+            k0 = 0
+            while k0 < B:
+                k1 = min(k0 + C, B)
+                cs = k1 - k0
+                chunk = s_global[k0:k1]
+                chunk_cpu = chunk.detach().to('cpu').clone()
+                chunk_np = chunk_cpu.numpy()
+
+                if ne > 0:
+                    De = _l1(chunk, self.est_b[:ne])
+                    be_dev = torch.argmin(De, dim=1)
+                    de_dev = De.gather(1, be_dev.unsqueeze(1)).squeeze(1)
+                    de = de_dev.to('cpu').numpy().copy()
+                    be = be_dev.to('cpu').numpy().astype(np.int64)
+                    del De, be_dev, de_dev
+                else:
+                    de = np.full(cs, np.float32(_INF), dtype=np.float32)
+                    be = np.full(cs, -1, dtype=np.int64)
+
+                Dres = np.empty((cs, cap_stride), dtype=np.float32)
                 if nr > 0:
-                    row = Dres[t, :nr]
-                    best_res = int(row.argmin())
-                    dist_res = float(row[best_res])
-                else:
-                    best_res = -1
-                    dist_res = _INF
+                    res_dev = res_b_t[:nr].to(dev)
+                    Dres[:, :nr] = _l1(chunk, res_dev).to('cpu').numpy()
+                    del res_dev
 
-                in_reserve = dist_res < dist_est          # est wins ties
-                nearest_dist = dist_res if in_reserve else dist_est
+                G = _l1(chunk, chunk).to('cpu').numpy()
+                dirty = np.zeros(cs, dtype=bool)
 
-                if nearest_dist <= s:
-                    if in_reserve:
-                        res_S[best_res] += 1.0
-                        res_hits[best_res] += 1.0
-                        if float(res_hits[best_res]) >= grad_hits:
-                            # ---------------------------------- _graduate(r)
-                            r = best_res
-                            if ne >= M:
-                                lam = est_S_t / (est_E_t + eps)
-                                slot = _argmin_lowest(lam[:M])
-                                evict_lams.append(
-                                    float((est_S_t[slot] / (est_E_t[slot] + eps)).item()))
-                            else:
-                                slot = ne
-                                ne += 1
-                            pending[slot] = res_b_t[r].clone()
-                            est_S[slot] = res_S[r]
-                            est_E[slot] = res_E[r]
-                            est_age[slot] = res_age[r]
-                            n_grad += 1
-                            exit_ages.append(int(res_age[r]))
-                            # distances to the promoted signature are exactly
-                            # the reserve column r (same vector).
-                            apply_est_col(t, slot, Dres[:, r].copy())
-                            # compact the reserve (shift left by one)
-                            if r < nr - 1:
-                                res_b[r:nr - 1] = res_b[r + 1:nr].copy()
-                                res_S[r:nr - 1] = res_S[r + 1:nr].copy()
-                                res_E[r:nr - 1] = res_E[r + 1:nr].copy()
-                                res_age[r:nr - 1] = res_age[r + 1:nr].copy()
-                                res_hits[r:nr - 1] = res_hits[r + 1:nr].copy()
-                                Dres[:, r:nr - 1] = Dres[:, r + 1:nr].copy()
-                            res_b[nr - 1] = 0.0
-                            res_S[nr - 1] = 0.0
-                            res_E[nr - 1] = 0.0
-                            res_age[nr - 1] = 0
-                            res_hits[nr - 1] = 0.0
-                            nr -= 1
-                    else:
-                        est_S[best_est] += 1.0
-                else:
-                    if ne < M:
-                        # ---------------------------------- _seed_established
+                def apply_est_col(t, slot, col):
+                    lo = t + 1
+                    if lo >= cs:
+                        return
+                    d = col[lo:]
+                    cur = de[lo:]
+                    cb = be[lo:]
+                    upd = (d < cur) | ((d == cur) & (slot <= cb))
+                    nd = (cb == slot) & (d > cur)
+                    if upd.any():
+                        cur[upd] = d[upd]
+                        cb[upd] = slot
+                    if nd.any():
+                        dirty[lo:] |= nd
+
+                for t in range(cs):
+                    if ne == 0 and nr == 0:
                         slot = ne
                         pending[slot] = chunk_cpu[t].clone()
                         est_S[slot] = 0.0
@@ -339,28 +479,104 @@ class FastCountedCoverageBank(CountedCoverageBank):
                         ne += 1
                         n_admits += 1
                         apply_est_col(t, slot, G[:, t])
+                        continue
+
+                    if dirty[t]:
+                        n_dirty += 1
+                        flush_pending()
+                        d1 = _l1(chunk[t:t + 1], self.est_b[:ne])[0]
+                        bi = _argmin_lowest(d1)
+                        be[t] = bi
+                        de[t] = np.float32(d1[bi].item())
+                        dirty[t] = False
+
+                    dist_est = float(de[t])
+                    best_est = int(be[t])
+                    if nr > 0:
+                        row = Dres[t, :nr]
+                        best_res = int(row.argmin())
+                        dist_res = float(row[best_res])
                     else:
-                        # -------------------------------------- _seed_reserve
-                        if nr < cap:
-                            j = nr
-                            nr += 1
+                        best_res = -1
+                        dist_res = _INF
+
+                    in_reserve = dist_res < dist_est
+                    nearest_dist = dist_res if in_reserve else dist_est
+
+                    if nearest_dist <= s:
+                        if in_reserve:
+                            res_S[best_res] += 1.0
+                            res_hits[best_res] += 1.0
+                            if float(res_hits[best_res]) >= grad_hits:
+                                r = best_res
+                                if ne >= M:
+                                    if lam_np is None:
+                                        lam_np = (est_S_t[:M] / (est_E_t[:M] + eps)).numpy().copy()
+                                    slot = int(lam_np.argmin())
+                                    evict_lams.append(float(lam_np[slot]))
+                                else:
+                                    slot = ne
+                                    ne += 1
+                                pending[slot] = res_b_t[r].clone()
+                                est_S[slot] = res_S[r]
+                                est_E[slot] = res_E[r]
+                                est_age[slot] = res_age[r]
+                                if lam_np is not None:
+                                    lam_np[slot] = np.float32(est_S[slot]) / np.float32(est_E[slot] + eps32)
+                                n_grad += 1
+                                exit_ages.append(int(res_age[r]))
+                                apply_est_col(t, slot, Dres[:, r].copy())
+                                if r < nr - 1:
+                                    res_b[r:nr - 1] = res_b[r + 1:nr].copy()
+                                    res_S[r:nr - 1] = res_S[r + 1:nr].copy()
+                                    res_E[r:nr - 1] = res_E[r + 1:nr].copy()
+                                    res_age[r:nr - 1] = res_age[r + 1:nr].copy()
+                                    res_hits[r:nr - 1] = res_hits[r + 1:nr].copy()
+                                    if t + 1 < cs:
+                                        Dres[t + 1:, r:nr - 1] = Dres[t + 1:, r + 1:nr].copy()
+                                res_b[nr - 1] = 0.0
+                                res_S[nr - 1] = 0.0
+                                res_E[nr - 1] = 0.0
+                                res_age[nr - 1] = 0
+                                res_hits[nr - 1] = 0.0
+                                nr -= 1
                         else:
-                            j = _argmax_lowest(res_age_t[:nr])
-                            n_flushed += 1
-                            exit_ages.append(int(res_age[j]))
-                        res_b[j] = chunk_np[t]
-                        res_S[j] = 0.0
-                        res_E[j] = 0.0
-                        res_age[j] = 0
-                        res_hits[j] = 0.0
-                        Dres[:, j] = G[:, t]
-                        n_admits += 1
+                            est_S[best_est] += 1.0
+                            if lam_np is not None:
+                                lam_np[best_est] = np.float32(est_S[best_est]) / np.float32(est_E[best_est] + eps32)
+                    else:
+                        if ne < M:
+                            slot = ne
+                            pending[slot] = chunk_cpu[t].clone()
+                            est_S[slot] = 0.0
+                            est_E[slot] = 0.0
+                            est_age[slot] = 0
+                            ne += 1
+                            n_admits += 1
+                            apply_est_col(t, slot, G[:, t])
+                        else:
+                            if nr < cap:
+                                j = nr
+                                nr += 1
+                            else:
+                                j = int(res_age[:nr].argmax())
+                                n_flushed += 1
+                                exit_ages.append(int(res_age[j]))
+                            res_b[j] = chunk_np[t]
+                            res_S[j] = 0.0
+                            res_E[j] = 0.0
+                            res_age[j] = 0
+                            res_hits[j] = 0.0
+                            if t + 1 < cs:
+                                Dres[t + 1:, j] = G[t + 1:, t]
+                            n_admits += 1
+
+                flush_pending()
+                k0 = k1
 
             flush_pending()
-            k0 = k1
 
         # ---- write host mirrors back --------------------------------------
-        flush_pending()
         self.est_S.copy_(est_S_t)
         self.est_E.copy_(est_E_t)
         self.est_age.copy_(est_age_t)

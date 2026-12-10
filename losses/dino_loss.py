@@ -8,6 +8,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
+try:
+    from .triton_ibot import triton_sinkhorn_materialize as _triton_sinkhorn_materialize
+except Exception:
+    _triton_sinkhorn_materialize = None
+
 
 class DINOLoss(nn.Module):
     """
@@ -62,33 +67,39 @@ class DINOLoss(nn.Module):
         temp = self.teacher_temp_schedule(current_iteration)
 
         normalized_teacher = self.sinkhorn_knopp_normalization(teacher_output, temp)
-        normalized_teacher = normalized_teacher.detach().chunk(2)
+        q0, q1 = normalized_teacher.detach().chunk(2)
 
         # Temperature: per-sample or scalar
         if sample_temperatures is not None:
             tau_repeated = sample_temperatures.repeat(self.ncrops)
-            student_out = student_output / tau_repeated.unsqueeze(1)
+            student_scaled = student_output / tau_repeated.unsqueeze(1)
         else:
-            student_out = student_output / self.student_temp
+            student_scaled = student_output / self.student_temp
 
-        student_out = student_out.chunk(self.ncrops)
+        # Compute log_softmax ONCE per student view (ncrops=10 instead of 18), and combine
+        # q0 + q1 for all non-global views (v >= 2) so each local crop is touched once.
+        student_log_probs = F.log_softmax(student_scaled, dim=-1).chunk(self.ncrops)
+        n_views = len(student_log_probs)
+        n_loss_terms = 2 * n_views - 2
 
-        total_loss = 0
-        n_loss_terms = 0
-        for iq, q in enumerate(normalized_teacher):
-            for v in range(len(student_out)):
-                if v == iq:
-                    continue
-                loss = torch.sum(-q * F.log_softmax(student_out[v], dim=-1), dim=-1)
+        q_sum = q0 + q1
+        if sample_weights is not None:
+            w_norm = sample_weights / sample_weights.sum()
+            total_loss = (
+                (torch.sum(-q0 * student_log_probs[1], dim=-1) * w_norm).sum()
+                + (torch.sum(-q1 * student_log_probs[0], dim=-1) * w_norm).sum()
+            )
+            for v in range(2, n_views):
+                total_loss = total_loss + (torch.sum(-q_sum * student_log_probs[v], dim=-1) * w_norm).sum()
+        else:
+            total_loss = (
+                torch.sum(-q0 * student_log_probs[1], dim=-1).mean()
+                + torch.sum(-q1 * student_log_probs[0], dim=-1).mean()
+            )
+            for v in range(2, n_views):
+                total_loss = total_loss + torch.sum(-q_sum * student_log_probs[v], dim=-1).mean()
 
-                if sample_weights is not None:
-                    total_loss += (loss * sample_weights).sum() / sample_weights.sum()
-                else:
-                    total_loss += loss.mean()
-
-                n_loss_terms += 1
-
-        total_loss /= n_loss_terms
+        total_loss = total_loss / n_loss_terms
         return total_loss
     
     @torch.no_grad()
@@ -96,6 +107,9 @@ class DINOLoss(nn.Module):
         """Apply Sinkhorn-Knopp normalization."""
         if n_iterations is None:
             n_iterations = self.n_iterations
+
+        if _triton_sinkhorn_materialize is not None and teacher_output.is_cuda:
+            return _triton_sinkhorn_materialize(teacher_output, teacher_temp, n_iterations=n_iterations)
         
         teacher_output = teacher_output.float()
         world_size = dist.get_world_size() if dist.is_initialized() else 1

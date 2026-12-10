@@ -129,16 +129,36 @@ def load_pretrained_linear_weights(linear_classifier, model_name, patch_size):
         print("We use random linear weights.")
 
 
-def clip_gradients(model, clip):
+def clip_gradients(model, clip, return_norms=True):
+    grads = [p.grad.data for p in model.parameters() if p.grad is not None]
+    if not grads:
+        return [] if return_norms else None
+    if grads[0].is_cuda:
+        # Per-parameter L2 clipping (exact math: clip / (||g||_2 + 1e-6), capped at 1.0)
+        # using vectorized foreach kernels (0 host syncs when return_norms=False).
+        by_key = {}
+        for g in grads:
+            by_key.setdefault((g.device, g.dtype), []).append(g)
+        all_norms = [] if return_norms else None
+        for group_grads in by_key.values():
+            norm_tensors = torch._foreach_norm(group_grads, 2)
+            norms_vec = torch.stack(norm_tensors)
+            clip_coefs = torch.clamp(clip / (norms_vec + 1e-6), max=1.0)
+            torch._foreach_mul_(group_grads, list(clip_coefs.unbind(0)))
+            if return_norms:
+                all_norms.append(norms_vec)
+        if return_norms:
+            return torch.cat(all_norms).tolist() if len(all_norms) > 1 else all_norms[0].tolist()
+        return None
     norms = []
-    for name, p in model.named_parameters():
-        if p.grad is not None:
-            param_norm = p.grad.data.norm(2)
+    for g in grads:
+        param_norm = g.norm(2)
+        if return_norms:
             norms.append(param_norm.item())
-            clip_coef = clip / (param_norm + 1e-6)
-            if clip_coef < 1:
-                p.grad.data.mul_(clip_coef)
-    return norms
+        clip_coef = clip / (param_norm + 1e-6)
+        if clip_coef < 1:
+            g.mul_(clip_coef)
+    return norms if return_norms else None
 
 
 def cancel_gradients_last_layer_epochwise(epoch, model, freeze_last_layer):
@@ -1163,7 +1183,13 @@ def get_params_groups_with_layer_decay(model, lr_decay_rate=0.9, num_layers=None
         # Create group key (lr_mult is part of the key so patch_embed — which now
         # has a different lr_mult — does not get merged into the layer_0 group
         # shared with cls_token / pos_embed / mask_token / register_tokens).
-        group_key = f"layer_{layer_id}_wd_{wd_mult}_lr_{lr_mult:.6f}"
+        # When lr_decay_rate == 1.0, every layer has identical lr_mult, so omit
+        # layer_id to collapse 52 redundant backbone groups into 4 (exact same
+        # per-parameter lr and weight_decay, faster fused AdamW).
+        if lr_decay_rate == 1.0:
+            group_key = f"wd_{wd_mult}_lr_{lr_mult:.6f}"
+        else:
+            group_key = f"layer_{layer_id}_wd_{wd_mult}_lr_{lr_mult:.6f}"
         
         if group_key not in param_group_names:
             param_group_names[group_key] = {

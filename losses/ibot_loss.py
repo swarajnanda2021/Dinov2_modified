@@ -8,6 +8,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
+try:
+    from .triton_ibot import triton_ibot_loss_gathered as _triton_ibot_loss_gathered
+except Exception:
+    _triton_ibot_loss_gathered = None
+
 
 class iBOTPatchLoss(nn.Module):
     """
@@ -77,19 +82,7 @@ class iBOTPatchLoss(nn.Module):
             # masks_weight is [B] per-sample weights, map to per-token
             weights = masks_weight[sample_idx]  # [M]
         
-        # Sinkhorn-Knopp normalization on teacher
-        teacher_normalized = self.sinkhorn_knopp_normalization(teacher_masked, teacher_temp)
-        
-        # Student log probabilities
-        student_log_probs = F.log_softmax(student_masked / self.student_temp, dim=-1)
-        
-        # Cross-entropy loss per token
-        loss_per_token = -torch.sum(teacher_normalized.detach() * student_log_probs, dim=-1)  # [M]
-        
-        # Weighted mean: sum(loss * weight) / B gives equal contribution per sample
-        weighted_loss = (loss_per_token * weights).sum() / B
-        
-        return weighted_loss
+        return self.forward_gathered(student_masked, teacher_masked, weights, B, teacher_temp)
 
     def forward_gathered(
         self,
@@ -123,6 +116,17 @@ class iBOTPatchLoss(nn.Module):
         
         if M == 0:
             return torch.tensor(0.0, device=device, dtype=dtype)
+
+        if _triton_ibot_loss_gathered is not None and student_proj.is_cuda and teacher_proj.is_cuda:
+            return _triton_ibot_loss_gathered(
+                student_proj,
+                teacher_proj,
+                weights,
+                batch_size,
+                self.student_temp,
+                teacher_temp,
+                n_iterations=self.n_iterations,
+            )
         
         # Sinkhorn-Knopp normalization on teacher
         teacher_normalized = self.sinkhorn_knopp_normalization(teacher_proj, teacher_temp)

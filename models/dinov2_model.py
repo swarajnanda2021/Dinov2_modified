@@ -34,11 +34,15 @@ class CombinedModelDINO(nn.Module):
         self.num_masks = num_masks
         self.patch_size = patch_size
     
-    def set_grad_checkpointing(self, enable=True):
+    def set_grad_checkpointing(self, enable=True, num_blocks=None):
         """Enable gradient checkpointing in the backbone."""
         if hasattr(self.backbone, 'set_grad_checkpointing'):
-            self.backbone.set_grad_checkpointing(enable)
-            print(f"✓ Gradient checkpointing {'enabled' if enable else 'disabled'} in CombinedModelDINO backbone")
+            try:
+                self.backbone.set_grad_checkpointing(enable, num_blocks=num_blocks)
+            except TypeError:
+                self.backbone.set_grad_checkpointing(enable)
+            suffix = f" ({num_blocks} blocks)" if (enable and num_blocks is not None) else ""
+            print(f"✓ Gradient checkpointing {'enabled' if enable else 'disabled'}{suffix} in CombinedModelDINO backbone")
         else:
             print(f"⚠ Warning: Backbone does not support gradient checkpointing")
 
