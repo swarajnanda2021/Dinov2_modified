@@ -530,7 +530,11 @@ def setup_ddp_model(model, args, find_unused=False):
     # Enable gradient checkpointing BEFORE wrapping
     if hasattr(args, 'grad_checkpointing') and args.grad_checkpointing:
         if hasattr(model, 'set_grad_checkpointing'):
-            model.set_grad_checkpointing(True)
+            skip_br = int(getattr(args, 'grad_checkpoint_skip_last_branches', 0))
+            try:
+                model.set_grad_checkpointing(True, skip_last_branches=skip_br)
+            except TypeError:
+                model.set_grad_checkpointing(True)
             print(f"Enabled gradient checkpointing before wrapping")
 
     # Hand-rolled data parallelism instead of DDP: DDP wraps the autograd graph and

@@ -20,9 +20,33 @@ from timm.models._manipulate import checkpoint_seq
 try:
     from .triton_kernels import fast_layer_norm as _triton_fast_ln
     from .triton_kernels import fused_layerscale_residual_add as _triton_layerscale_res
+    from .triton_kernels import fused_layerscale_residual_add_scaled as _triton_layerscale_res_scaled
 except Exception:
     _triton_fast_ln = None
     _triton_layerscale_res = None
+    _triton_layerscale_res_scaled = None
+
+try:
+    from .fp8_train import (
+        fp8_train_ln_linear as _fp8_train_ln_linear,
+        fp8_train_linear as _fp8_train_linear,
+        fp8_train_ln_mlp as _fp8_train_ln_mlp,
+        fp8_scout_ln_linear_op as _fp8_scout_ln_linear,
+        fp8_scout_linear_op as _fp8_scout_linear,
+        fp8_scout_ln_mlp_op as _fp8_scout_ln_mlp,
+    )
+except Exception:
+    _fp8_train_ln_linear = None
+    _fp8_train_linear = None
+    _fp8_train_ln_mlp = None
+    _fp8_scout_ln_linear = None
+    _fp8_scout_linear = None
+    _fp8_scout_ln_mlp = None
+
+try:
+    from models.fp8_scout import is_fp8_scout_on as _is_fp8_scout_on
+except Exception:
+    _is_fp8_scout_on = None
 
 # Cache for attention bias to avoid recomputation
 attn_bias_cache = {}
@@ -249,6 +273,7 @@ class TransformerBlock(nn.Module):
             self.k_norm = nn.Identity()
         
         self.drop_path_prob = float(drop_path)
+        self._inv_keep = (1.0 / (1.0 - self.drop_path_prob)) if (0.0 < self.drop_path_prob < 1.0) else 1.0
         self.drop_path = nn.Identity() if drop_path == 0. else DropPath(drop_path)
         self.norm2 = norm_layer(dim)
         self._use_triton_ln = isinstance(self.norm1, nn.LayerNorm) and isinstance(self.norm2, nn.LayerNorm)
@@ -272,46 +297,214 @@ class TransformerBlock(nn.Module):
             self.gamma_1 = None
             self.gamma_2 = None
 
+        self.fp8_training = False
+        _proj_drop_zero = isinstance(self.proj_drop, nn.Identity) or (
+            isinstance(self.proj_drop, nn.Dropout) and self.proj_drop.p == 0.0
+        )
+        self._fp8_attn_ok = (
+            isinstance(self.norm1, nn.LayerNorm)
+            and _proj_drop_zero
+            and (self.qkv.in_features % 16 == 0)
+            and (self.qkv.out_features % 16 == 0)
+            and (self.proj.out_features % 16 == 0)
+        )
+        _mlp_drop = getattr(self.mlp, "drop", nn.Identity())
+        _mlp_drop_zero = isinstance(_mlp_drop, nn.Identity) or (
+            isinstance(_mlp_drop, nn.Dropout) and _mlp_drop.p == 0.0
+        )
+        self._fp8_mlp_ok = (
+            isinstance(self.mlp, Mlp)
+            and isinstance(self.mlp.act, nn.GELU)
+            and getattr(self.mlp.act, "approximate", "none") == "none"
+            and _mlp_drop_zero
+            and isinstance(self.norm2, nn.LayerNorm)
+            and (self.mlp.fc1.in_features % 16 == 0)
+            and (self.mlp.fc1.out_features % 16 == 0)
+            and (self.mlp.fc2.out_features % 16 == 0)
+        )
+
+    def _attn_branch_train(self, x, attn_bias=None):
+        """Training attention branch for a survived DropPath draw (scale = 1 / (1 - drop_path_prob))."""
+        shortcut = x
+        B, N, C = x.shape
+        use_bf16 = x.is_cuda and torch.is_autocast_enabled() and (torch.get_autocast_dtype("cuda") == torch.bfloat16)
+
+        if self.fp8_training and self._fp8_attn_ok and _fp8_train_ln_linear is not None and x.is_cuda:
+            qkv = _fp8_train_ln_linear(x, self.norm1, self.qkv).reshape(B, N, 3, self.num_heads, self.head_dim)
+        else:
+            if x.is_cuda and _triton_fast_ln is not None and self._use_triton_ln:
+                x_n = _triton_fast_ln(x, self.norm1, out_bf16=use_bf16)
+            else:
+                x_n = self.norm1(x)
+            qkv = self.qkv(x_n).reshape(B, N, 3, self.num_heads, self.head_dim)
+
+        q, k, v = qkv.unbind(dim=2)
+        if x.is_cuda and _triton_fast_ln is not None and self._use_triton_qknorm:
+            qk_bf16 = (v.dtype == torch.bfloat16)
+            q = _triton_fast_ln(q, self.q_norm, out_bf16=qk_bf16)
+            k = _triton_fast_ln(k, self.k_norm, out_bf16=qk_bf16)
+            if not qk_bf16:
+                q = q.to(v.dtype)
+                k = k.to(v.dtype)
+        else:
+            q = self.q_norm(q).to(v.dtype)
+            k = self.k_norm(k).to(v.dtype)
+
+        attn_out = xops.memory_efficient_attention(q, k, v, attn_bias=attn_bias, scale=self.scale).reshape(B, N, C)
+        if self.fp8_training and self._fp8_attn_ok and _fp8_train_linear is not None and x.is_cuda:
+            proj_out = _fp8_train_linear(attn_out, self.proj)
+        else:
+            proj_out = self.proj_drop(self.proj(attn_out))
+
+        scale = self._inv_keep
+        if self.gamma_1 is not None:
+            if x.is_cuda and _triton_layerscale_res_scaled is not None:
+                return _triton_layerscale_res_scaled(shortcut, proj_out, self.gamma_1, scale)
+            return shortcut + (self.gamma_1 * proj_out) * scale
+        return shortcut + proj_out * scale
+
+    def _mlp_branch_train(self, x):
+        """Training MLP branch for a survived DropPath draw (scale = 1 / (1 - drop_path_prob))."""
+        use_bf16 = x.is_cuda and torch.is_autocast_enabled() and (torch.get_autocast_dtype("cuda") == torch.bfloat16)
+
+        if self.fp8_training and self._fp8_mlp_ok and _fp8_train_ln_mlp is not None and x.is_cuda:
+            mlp_out = _fp8_train_ln_mlp(x, self.norm2, self.mlp)
+        else:
+            if x.is_cuda and _triton_fast_ln is not None and self._use_triton_ln:
+                x_n = _triton_fast_ln(x, self.norm2, out_bf16=use_bf16)
+            else:
+                x_n = self.norm2(x)
+            mlp_out = self.mlp(x_n)
+
+        scale = self._inv_keep
+        if self.gamma_2 is not None:
+            if x.is_cuda and _triton_layerscale_res_scaled is not None:
+                return _triton_layerscale_res_scaled(x, mlp_out, self.gamma_2, scale)
+            return x + (self.gamma_2 * mlp_out) * scale
+        return x + mlp_out * scale
+
+    def _both_branches_train(self, x, attn_bias=None):
+        """Run both survived branches under one checkpoint boundary (1 saved tensor instead of 2)."""
+        x = self._attn_branch_train(x, attn_bias)
+        return self._mlp_branch_train(x)
+
+    def _eval_forward(self, x, attn_bias=None):
+        """Clean eval / no-grad forward (Inductor fuses BF16 teacher with zero graph breaks)."""
+        shortcut = x
+        x = self.norm1(x)
+        B, N, C = x.shape
+        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = self.q_norm(q).to(v.dtype)
+        k = self.k_norm(k).to(v.dtype)
+        x = xops.memory_efficient_attention(q, k, v, attn_bias=attn_bias, scale=self.scale).reshape(B, N, C)
+        x = self.proj_drop(self.proj(x))
+        if self.gamma_1 is not None:
+            x = shortcut + self.gamma_1 * x
+        else:
+            x = shortcut + x
+        mlp_out = self.mlp(self.norm2(x))
+        if self.gamma_2 is not None:
+            x = x + self.gamma_2 * mlp_out
+        else:
+            x = x + mlp_out
+        return x
+
+    def _scout_fp8_mlp_forward(
+        self, x, attn_bias,
+        qkv_w8, qkv_sw, qkv_b,
+        proj_w8, proj_sw, proj_b,
+        fc1_w8, fc1_sw, fc1_b,
+        fc2_w8, fc2_sw, fc2_b,
+    ):
+        """Fused FP8 scout forward (LN->FP8 + _scaled_mm + GELU->FP8); weights passed as args for 0 Dynamo recompiles."""
+        shortcut = x
+        B, N, C = x.shape
+        qkv = _fp8_scout_ln_linear(
+            x, self.norm1.weight, self.norm1.bias, float(self.norm1.eps),
+            qkv_w8, qkv_sw, qkv_b,
+        ).reshape(B, N, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = self.q_norm(q).to(v.dtype)
+        k = self.k_norm(k).to(v.dtype)
+        x = xops.memory_efficient_attention(q, k, v, attn_bias=attn_bias, scale=self.scale).reshape(B, N, C)
+        x = _fp8_scout_linear(x, proj_w8, proj_sw, proj_b)
+        if self.gamma_1 is not None:
+            x = shortcut + self.gamma_1 * x
+        else:
+            x = shortcut + x
+        mlp_out = _fp8_scout_ln_mlp(
+            x, self.norm2.weight, self.norm2.bias, float(self.norm2.eps),
+            fc1_w8, fc1_sw, fc1_b,
+            fc2_w8, fc2_sw, fc2_b,
+        )
+        if self.gamma_2 is not None:
+            x = x + self.gamma_2 * mlp_out
+        else:
+            x = x + mlp_out
+        return x
+
     def forward(self, x, attn_bias=None):
         """
         Args:
             x: Either [B,N,D] for regular or [1,total_tokens,D] for packed
             attn_bias: None for regular, BlockDiagonalMask for packed
         """
-        use_triton = torch.is_grad_enabled() and x.is_cuda
+        if not torch.is_grad_enabled():
+            if (
+                _is_fp8_scout_on is not None
+                and _is_fp8_scout_on()
+                and getattr(self.qkv, "_w8", None) is not None
+                and self._fp8_attn_ok
+                and self._fp8_mlp_ok
+                and _fp8_scout_ln_mlp is not None
+                and x.is_cuda
+            ):
+                return self._scout_fp8_mlp_forward(
+                    x, attn_bias,
+                    self.qkv._w8, self.qkv._s_w, self.qkv._b_bf16,
+                    self.proj._w8, self.proj._s_w, self.proj._b_bf16,
+                    self.mlp.fc1._w8, self.mlp.fc1._s_w, self.mlp.fc1._b_bf16,
+                    self.mlp.fc2._w8, self.mlp.fc2._s_w, self.mlp.fc2._b_bf16,
+                )
+            return self._eval_forward(x, attn_bias)
+
+        if self.drop_path_prob == 0.0:
+            x = self._attn_branch_train(x, attn_bias)
+            return self._mlp_branch_train(x)
+
+        use_triton = x.is_cuda
+        use_bf16 = use_triton and torch.is_autocast_enabled() and (torch.get_autocast_dtype("cuda") == torch.bfloat16)
         shortcut = x
-        if use_triton and _triton_fast_ln is not None and self._use_triton_ln:
-            x = _triton_fast_ln(x, self.norm1, out_bf16=False)
-        else:
-            x = self.norm1(x)
-        
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)
+
+        if self.fp8_training and self._fp8_attn_ok and _fp8_train_ln_linear is not None and use_triton:
+            qkv = _fp8_train_ln_linear(x, self.norm1, self.qkv).reshape(B, N, 3, self.num_heads, self.head_dim)
+        else:
+            if use_triton and _triton_fast_ln is not None and self._use_triton_ln:
+                x_n = _triton_fast_ln(x, self.norm1, out_bf16=use_bf16)
+            else:
+                x_n = self.norm1(x)
+            qkv = self.qkv(x_n).reshape(B, N, 3, self.num_heads, self.head_dim)
+
         q, k, v = qkv.unbind(dim=2)
-        
         if use_triton and _triton_fast_ln is not None and self._use_triton_qknorm:
-            out_bf16 = (v.dtype == torch.bfloat16)
-            q = _triton_fast_ln(q, self.q_norm, out_bf16=out_bf16)
-            k = _triton_fast_ln(k, self.k_norm, out_bf16=out_bf16)
-            if not out_bf16:
+            qk_bf16 = (v.dtype == torch.bfloat16)
+            q = _triton_fast_ln(q, self.q_norm, out_bf16=qk_bf16)
+            k = _triton_fast_ln(k, self.k_norm, out_bf16=qk_bf16)
+            if not qk_bf16:
                 q = q.to(v.dtype)
                 k = k.to(v.dtype)
         else:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-            q = q.to(v.dtype)
-            k = k.to(v.dtype)
-        
-        x = xops.memory_efficient_attention(
-            q, k, v,
-            attn_bias=attn_bias,
-            scale=self.scale
-        )
-        
-        x = x.reshape(B, N, C)
-        x = self.proj(x)
-        x = self.proj_drop(x)
-        
+            q = self.q_norm(q).to(v.dtype)
+            k = self.k_norm(k).to(v.dtype)
+
+        x = xops.memory_efficient_attention(q, k, v, attn_bias=attn_bias, scale=self.scale).reshape(B, N, C)
+        if self.fp8_training and self._fp8_attn_ok and _fp8_train_linear is not None and use_triton:
+            x = _fp8_train_linear(x, self.proj)
+        else:
+            x = self.proj_drop(self.proj(x))
+
         if self.gamma_1 is not None:
             if use_triton and _triton_layerscale_res is not None:
                 x = _triton_layerscale_res(shortcut, x, self.gamma_1, self.drop_path_prob, self.training)
@@ -319,12 +512,15 @@ class TransformerBlock(nn.Module):
                 x = shortcut + self.drop_path(self.gamma_1 * x)
         else:
             x = shortcut + self.drop_path(x)
-        
-        if use_triton and _triton_fast_ln is not None and self._use_triton_ln:
-            x_norm2 = _triton_fast_ln(x, self.norm2, out_bf16=False)
+
+        if self.fp8_training and self._fp8_mlp_ok and _fp8_train_ln_mlp is not None and use_triton:
+            mlp_out = _fp8_train_ln_mlp(x, self.norm2, self.mlp)
         else:
-            x_norm2 = self.norm2(x)
-        mlp_out = self.mlp(x_norm2)
+            if use_triton and _triton_fast_ln is not None and self._use_triton_ln:
+                x_norm2 = _triton_fast_ln(x, self.norm2, out_bf16=use_bf16)
+            else:
+                x_norm2 = self.norm2(x)
+            mlp_out = self.mlp(x_norm2)
 
         if self.gamma_2 is not None:
             if use_triton and _triton_layerscale_res is not None:
@@ -333,7 +529,7 @@ class TransformerBlock(nn.Module):
                 x = x + self.drop_path(self.gamma_2 * mlp_out)
         else:
             x = x + self.drop_path(mlp_out)
-        
+
         return x
 
 
@@ -409,6 +605,14 @@ class VisionTransformer(nn.Module):
 
         self.grad_checkpointing = False
         self.grad_checkpoint_blocks = None
+        self.grad_checkpoint_skip_last_branches = 0
+        self.drop_path_skip_mode = "balanced"
+        self.fp8_training = False
+        self._blocks_compiled = False
+        self._dp_shared_seed = 1337
+        self._dp_shared_gen = None
+        self._drop_path_uniform_flag = bool(drop_path_uniform)
+        self._drop_path_rate = float(drop_path_rate)
         
         if isinstance(img_size, tuple):
             num_patches = (img_size[0] // patch_size) * (img_size[1] // patch_size)
@@ -503,9 +707,70 @@ class VisionTransformer(nn.Module):
         return {"pos_embed", "cls_token", "register_tokens", "mask_token"}
     
     @torch.jit.ignore
-    def set_grad_checkpointing(self, enable=True, num_blocks=None):
-        self.grad_checkpointing = enable
+    def set_grad_checkpointing(self, enable=True, num_blocks=None, skip_last_branches=0):
+        self.grad_checkpointing = bool(enable)
         self.grad_checkpoint_blocks = num_blocks
+        self.grad_checkpoint_skip_last_branches = max(0, int(skip_last_branches))
+
+    @torch.jit.ignore
+    def set_drop_path_skip_mode(self, mode: str = "balanced"):
+        if mode not in ("balanced", "independent", "off"):
+            raise ValueError(f"drop_path_skip_mode must be 'balanced', 'independent', or 'off', got {mode!r}")
+        self.drop_path_skip_mode = mode
+
+    @torch.jit.ignore
+    def seed_drop_path_shared(self, seed: int):
+        self._dp_shared_seed = int(seed)
+        self._dp_shared_gen = None
+
+    @torch.jit.ignore
+    def set_fp8_training(self, enable: bool = True):
+        self.fp8_training = bool(enable)
+        for blk in self.blocks:
+            blk.fp8_training = self.fp8_training
+
+    @torch.jit.ignore
+    def compile_blocks(self):
+        """Compile per-branch training, eval, and fused FP8 scout block methods (0 graph breaks)."""
+        import torch._dynamo
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+        for blk in self.blocks:
+            blk._attn_branch_train = torch.compile(blk._attn_branch_train, dynamic=False)
+            blk._mlp_branch_train = torch.compile(blk._mlp_branch_train, dynamic=False)
+            blk._eval_forward = torch.compile(blk._eval_forward, dynamic=False)
+            if blk._fp8_attn_ok and blk._fp8_mlp_ok and _fp8_scout_ln_mlp is not None:
+                blk._scout_fp8_mlp_forward = torch.compile(blk._scout_fp8_mlp_forward, dynamic=False)
+            blk.forward = torch.compile(blk.forward, dynamic=False)
+        self._blocks_compiled = True
+
+    def _sample_drop_path_keeps(self):
+        """Sample (keep_attn, keep_mlp) boolean lists of length L for packed B=1 DropPath skipping.
+        - 'balanced' (uniform drop_path): shares K_attn, K_mlp ~ Binomial(L, 1-p) across ranks via
+          a deterministic CPU generator and draws rank-local random subsets via torch.randperm(L).
+          Each GPU sees the exact i.i.d. Bernoulli(1-p)^L joint distribution with 0 straggler skew.
+        - 'independent' (or CaiT ramp): draws independent per-branch Bernoulli(1 - p_i) on CPU."""
+        L = len(self.blocks)
+        if self.drop_path_skip_mode == "balanced" and self._drop_path_uniform_flag and (0.0 < self._drop_path_rate < 1.0):
+            if self._dp_shared_gen is None:
+                self._dp_shared_gen = torch.Generator(device="cpu").manual_seed(self._dp_shared_seed)
+            keep_prob = 1.0 - self._drop_path_rate
+            k_attn = int((torch.rand(L, generator=self._dp_shared_gen) < keep_prob).sum().item())
+            k_mlp = int((torch.rand(L, generator=self._dp_shared_gen) < keep_prob).sum().item())
+            perm_a = torch.randperm(L).tolist()
+            perm_m = torch.randperm(L).tolist()
+            keep_attn = [False] * L
+            keep_mlp = [False] * L
+            for idx in perm_a[:k_attn]:
+                keep_attn[idx] = True
+            for idx in perm_m[:k_mlp]:
+                keep_mlp[idx] = True
+            return keep_attn, keep_mlp
+
+        ua = torch.rand(L).tolist()
+        um = torch.rand(L).tolist()
+        keep_attn = [(blk.drop_path_prob == 0.0) or (ua[i] < (1.0 - blk.drop_path_prob)) for i, blk in enumerate(self.blocks)]
+        keep_mlp = [(blk.drop_path_prob == 0.0) or (um[i] < (1.0 - blk.drop_path_prob)) for i, blk in enumerate(self.blocks)]
+        return keep_attn, keep_mlp
 
     def interpolate_pos_embed(self, x, h, w):
         """Interpolate position embeddings for different image sizes."""
@@ -625,23 +890,123 @@ class VisionTransformer(nn.Module):
             x_packed.append(x_prep)
 
         attn_bias, x_cat = get_attn_bias_and_cat(x_packed)
-        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled() and not torch.jit.is_scripting()
-        if use_ckpt:
-            # Checkpoint-friendly version (supports selective checkpointing of first n_ckpt blocks)
-            n_ckpt = len(self.blocks) if self.grad_checkpoint_blocks is None else int(self.grad_checkpoint_blocks)
-            for idx, blk in enumerate(self.blocks):
-                if idx < n_ckpt:
-                    x_cat = torch.utils.checkpoint.checkpoint(
-                        blk,
-                        x_cat,
-                        attn_bias,
-                        use_reentrant=False
-                    )
-                else:
+        ext_compiled = (
+            (not self._blocks_compiled)
+            and len(self.blocks) > 0
+            and hasattr(self.blocks[0].forward, "_torchdynamo_orig_callable")
+        )
+        if not torch.is_grad_enabled():
+            if ext_compiled:
+                for blk in self.blocks:
                     x_cat = blk(x_cat, attn_bias=attn_bias)
+            elif (
+                _is_fp8_scout_on is not None
+                and _is_fp8_scout_on()
+                and len(self.blocks) > 0
+                and getattr(self.blocks[0].qkv, "_w8", None) is not None
+                and x_cat.is_cuda
+            ):
+                for blk in self.blocks:
+                    if blk._fp8_attn_ok and blk._fp8_mlp_ok and _fp8_scout_ln_mlp is not None:
+                        x_cat = blk._scout_fp8_mlp_forward(
+                            x_cat, attn_bias,
+                            blk.qkv._w8, blk.qkv._s_w, blk.qkv._b_bf16,
+                            blk.proj._w8, blk.proj._s_w, blk.proj._b_bf16,
+                            blk.mlp.fc1._w8, blk.mlp.fc1._s_w, blk.mlp.fc1._b_bf16,
+                            blk.mlp.fc2._w8, blk.mlp.fc2._s_w, blk.mlp.fc2._b_bf16,
+                        )
+                    else:
+                        x_cat = blk._eval_forward(x_cat, attn_bias)
+            else:
+                for blk in self.blocks:
+                    x_cat = blk._eval_forward(x_cat, attn_bias)
         else:
-            for blk in self.blocks:
-                x_cat = blk(x_cat, attn_bias=attn_bias)
+            use_ckpt = self.grad_checkpointing and not torch.jit.is_scripting()
+            can_skip_dp = (
+                self.training
+                and x_cat.shape[0] == 1
+                and self.drop_path_skip_mode != "off"
+                and self._drop_path_rate > 0.0
+                and not ext_compiled
+            )
+            if can_skip_dp:
+                keep_attn, keep_mlp = self._sample_drop_path_keeps()
+                active_blocks = [
+                    (idx, blk, keep_attn[idx], keep_mlp[idx])
+                    for idx, blk in enumerate(self.blocks)
+                    if keep_attn[idx] or keep_mlp[idx]
+                ]
+                if use_ckpt:
+                    if self.grad_checkpoint_blocks is not None:
+                        n_ckpt = int(self.grad_checkpoint_blocks)
+                        for idx, blk, ka, km in active_blocks:
+                            if idx < n_ckpt:
+                                if ka and km:
+                                    x_cat = torch.utils.checkpoint.checkpoint(
+                                        blk._both_branches_train, x_cat, attn_bias, use_reentrant=False
+                                    )
+                                elif ka:
+                                    x_cat = torch.utils.checkpoint.checkpoint(
+                                        blk._attn_branch_train, x_cat, attn_bias, use_reentrant=False
+                                    )
+                                else:
+                                    x_cat = torch.utils.checkpoint.checkpoint(
+                                        blk._mlp_branch_train, x_cat, use_reentrant=False
+                                    )
+                            else:
+                                if ka:
+                                    x_cat = blk._attn_branch_train(x_cat, attn_bias)
+                                if km:
+                                    x_cat = blk._mlp_branch_train(x_cat)
+                    else:
+                        skip_br = int(self.grad_checkpoint_skip_last_branches)
+                        rem = sum(int(ka) + int(km) for _, _, ka, km in active_blocks)
+                        for idx, blk, ka, km in active_blocks:
+                            br = int(ka) + int(km)
+                            if rem <= skip_br:
+                                if ka:
+                                    x_cat = blk._attn_branch_train(x_cat, attn_bias)
+                                if km:
+                                    x_cat = blk._mlp_branch_train(x_cat)
+                            elif ka and km and (rem - 2) >= skip_br:
+                                x_cat = torch.utils.checkpoint.checkpoint(
+                                    blk._both_branches_train, x_cat, attn_bias, use_reentrant=False
+                                )
+                            elif ka and km:
+                                x_cat = torch.utils.checkpoint.checkpoint(
+                                    blk._attn_branch_train, x_cat, attn_bias, use_reentrant=False
+                                )
+                                x_cat = blk._mlp_branch_train(x_cat)
+                            elif ka:
+                                x_cat = torch.utils.checkpoint.checkpoint(
+                                    blk._attn_branch_train, x_cat, attn_bias, use_reentrant=False
+                                )
+                            else:
+                                x_cat = torch.utils.checkpoint.checkpoint(
+                                    blk._mlp_branch_train, x_cat, use_reentrant=False
+                                )
+                            rem -= br
+                else:
+                    for _, blk, ka, km in active_blocks:
+                        if ka:
+                            x_cat = blk._attn_branch_train(x_cat, attn_bias)
+                        if km:
+                            x_cat = blk._mlp_branch_train(x_cat)
+            elif use_ckpt:
+                n_ckpt = len(self.blocks) if self.grad_checkpoint_blocks is None else int(self.grad_checkpoint_blocks)
+                for idx, blk in enumerate(self.blocks):
+                    if idx < n_ckpt:
+                        x_cat = torch.utils.checkpoint.checkpoint(
+                            blk,
+                            x_cat,
+                            attn_bias,
+                            use_reentrant=False
+                        )
+                    else:
+                        x_cat = blk(x_cat, attn_bias=attn_bias)
+            else:
+                for blk in self.blocks:
+                    x_cat = blk(x_cat, attn_bias=attn_bias)
 
         if torch.is_grad_enabled() and _triton_fast_ln is not None and isinstance(self.norm, nn.LayerNorm) and x_cat.is_cuda:
             x_cat = _triton_fast_ln(x_cat, self.norm, out_bf16=False)

@@ -48,6 +48,7 @@ class HandRolledDP(nn.Module):
         self.module = module                      # registered submodule -> .parameters() works
         # stable param order, shared by every rank (identical model construction)
         self._params = list(module.parameters())
+        self._ever_had_grad = [False] * len(self._params)
         self._flat_cache = None  # lazily populated on first sync_grads()
         if broadcast and _dist_on():
             for p in self._params:
@@ -93,6 +94,12 @@ class HandRolledDP(nn.Module):
         """All-reduce (average) gradients across ranks. Call AFTER backward() and
         BEFORE gradient clipping / optimizer.step()."""
         if not _dist_on():
+            ever = self._ever_had_grad
+            for i, p in enumerate(self._params):
+                if p.grad is not None:
+                    ever[i] = True
+                elif ever[i]:
+                    p.grad = torch.zeros_like(p)
             return
         world = dist.get_world_size()
         params = self._params
@@ -135,8 +142,13 @@ class HandRolledDP(nn.Module):
             dist.all_reduce(standalone_present, op=dist.ReduceOp.SUM)
             present_tensor = standalone_present
 
-        # (3) DDP parity: globally-unused params -> None (skip weight-decay / Adam drift)
+        # (3) DDP parity: globally-unused params -> None (skip weight-decay / Adam drift).
+        # If a param has previously participated in backward (_ever_had_grad=True), keep its
+        # zero grad on rare steps where all ranks dropped its DropPath branch simultaneously.
         present_list = present_tensor.tolist()
-        for pr, p in zip(present_list, params):
-            if pr == 0.0:
+        ever = self._ever_had_grad
+        for i, (pr, p) in enumerate(zip(present_list, params)):
+            if pr > 0.0:
+                ever[i] = True
+            elif not ever[i]:
                 p.grad = None

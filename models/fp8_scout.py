@@ -44,6 +44,20 @@ MIN_CAPABILITY = (8, 9)          # fp8 tensor cores: H100 (9,0) yes, A100 (8,0) 
 _FP8_ON = False                  # module-level switch; True only inside fp8_scout()
 _ONE = {}                        # device -> fp32 scalar 1.0 (tensorwise kernel scales)
 
+try:
+    from models.vision_transformer.fp8_train import (
+        triton_quant_rowwise_fp8 as _triton_quant_rowwise_fp8,
+        fp8_scout_linear_op as _fp8_scout_linear_op,
+    )
+except Exception:
+    _triton_quant_rowwise_fp8 = None
+    _fp8_scout_linear_op = None
+
+
+def is_fp8_scout_on():
+    """Return True iff execution is currently inside an active fp8_scout() context."""
+    return _FP8_ON
+
 
 def fp8_active_for(keep_rule, fp8_scout):
     """fp8 acts only in the v2 scout: True when --fp8_scout is True AND --keep_rule is v2.
@@ -63,6 +77,8 @@ def quantize_rowwise(x):
     """x: [R, K] fp32 or bf16. Returns (x8, s): x8 fp8 [R, K] row-major, s fp32 [R, 1],
     with x ~= x8 * s. The amax is exact in any float dtype (a max selects an element); the
     scale and the scaled values are computed in fp32."""
+    if _triton_quant_rowwise_fp8 is not None and x.is_cuda:
+        return _triton_quant_rowwise_fp8(x)
     x2 = x if x.is_contiguous() else x.contiguous()
     amax = x2.abs().amax(dim=1, keepdim=True).float().clamp_(min=_AMAX_FLOOR)   # [R,1] fp32
     s = amax / E4M3_MAX                                                          # [R,1] fp32
@@ -70,44 +86,49 @@ def quantize_rowwise(x):
     return x8, s
 
 
-def fp8_matmul(x8, s_x, w8, s_w, kernel=None):
-    """y = (x8 * s_x) @ (w8 * s_w).T in bf16. x8 fp8 [M,K]; s_x fp32 [M,1]; w8 fp8 [N,K]
+def fp8_matmul(x8, s_x, w8, s_w, kernel=None, bias=None):
+    """y = (x8 * s_x) @ (w8 * s_w).T [+ bias] in bf16. x8 fp8 [M,K]; s_x fp32 [M,1]; w8 fp8 [N,K]
     row-major; s_w fp32 [1,N]. w8.t() is the column-major [K,N] operand _scaled_mm needs."""
     kernel = FP8_KERNEL if kernel is None else kernel
     if kernel == 'rowwise':
-        return torch._scaled_mm(x8, w8.t(), s_x, s_w,
-                                out_dtype=torch.bfloat16, use_fast_accum=False)
+        return torch._scaled_mm(x8, w8.t(), s_x, s_w, bias=bias,
+                                out_dtype=torch.bfloat16, use_fast_accum=True)
     if kernel == 'tensorwise':
         one = _one(x8.device)
         y = torch._scaled_mm(x8, w8.t(), one, one,
-                             out_dtype=torch.bfloat16, use_fast_accum=False)
-        return (y * s_x * s_w).to(torch.bfloat16)
+                             out_dtype=torch.bfloat16, use_fast_accum=True)
+        y = (y * s_x * s_w).to(torch.bfloat16)
+        return (y + bias) if bias is not None else y
     raise ValueError("FP8_KERNEL must be 'rowwise' or 'tensorwise', got %r" % (kernel,))
 
 
-def fp8_linear(x, w8, s_w, bias, kernel=None):
+def fp8_linear(x, w8, s_w, bias, kernel=None, bias_bf16=None):
     """y = x @ w.T + bias with x quantized per row here and w pre-quantized per output channel.
     x: [..., K] fp32 or bf16; w8: fp8 [N, K]; s_w: fp32 [1, N]; bias: [N] or None.
     Returns bf16 [..., N], the dtype F.linear returns under bf16 autocast."""
+    kernel = FP8_KERNEL if kernel is None else kernel
+    if kernel == 'rowwise' and _fp8_scout_linear_op is not None and x.is_cuda:
+        b_bf = bias_bf16 if bias_bf16 is not None else (bias.to(torch.bfloat16) if bias is not None else None)
+        return _fp8_scout_linear_op(x, w8, s_w, b_bf)
     K = x.shape[-1]
     x8, s_x = quantize_rowwise(x.reshape(-1, K))
-    y = fp8_matmul(x8, s_x, w8, s_w, kernel)
-    if bias is not None:
-        y = y + bias.to(torch.bfloat16)
+    b_bf = bias_bf16 if bias_bf16 is not None else (bias.to(torch.bfloat16) if bias is not None else None)
+    y = fp8_matmul(x8, s_x, w8, s_w, kernel, bias=b_bf)
     return y.reshape(*x.shape[:-1], w8.shape[0])
 
 
 class ScoutFP8Linear(nn.Linear):
     """nn.Linear with an fp8 scout path. Installed by __class__ assignment, so the object, its
     Parameter objects (weight, bias), its registration order and its state_dict keys are those
-    of the original nn.Linear. _w8 / _s_w are plain attributes (not buffers): they are not in
-    state_dict(), not in buffers(), and exist only inside fp8_scout()."""
+    of the original nn.Linear. _w8 / _s_w / _b_bf16 are plain attributes (not buffers): they are
+    not in state_dict(), not in buffers(), and exist only inside fp8_scout()."""
     _w8 = None       # fp8 [N, K] row-major, set by fp8_scout()
     _s_w = None      # fp32 [1, N] contiguous, set by fp8_scout()
+    _b_bf16 = None   # bf16 [N] or None, set by fp8_scout()
 
     def forward(self, input):
         if _FP8_ON and self._w8 is not None:
-            return fp8_linear(input, self._w8, self._s_w, self.bias)
+            return fp8_linear(input, self._w8, self._s_w, self.bias, bias_bf16=self._b_bf16)
         return F.linear(input, self.weight, self.bias)     # the nn.Linear.forward statement
 
 
@@ -205,6 +226,7 @@ def fp8_scout(linears):
                 w8, s = quantize_rowwise(m.weight.detach())   # w [N,K] -> s [N,1]
                 m._w8 = w8                                     # fp8 [N,K] row-major
                 m._s_w = s.t().contiguous()                    # fp32 [1,N] contiguous
+                m._b_bf16 = m.bias.detach().to(torch.bfloat16) if m.bias is not None else None
         _FP8_ON = True
         yield
     finally:
@@ -212,3 +234,4 @@ def fp8_scout(linears):
         for m in linears:
             m._w8 = None
             m._s_w = None
+            m._b_bf16 = None

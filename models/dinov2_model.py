@@ -34,17 +34,44 @@ class CombinedModelDINO(nn.Module):
         self.num_masks = num_masks
         self.patch_size = patch_size
     
-    def set_grad_checkpointing(self, enable=True, num_blocks=None):
+    def set_grad_checkpointing(self, enable=True, num_blocks=None, skip_last_branches=0):
         """Enable gradient checkpointing in the backbone."""
         if hasattr(self.backbone, 'set_grad_checkpointing'):
             try:
-                self.backbone.set_grad_checkpointing(enable, num_blocks=num_blocks)
+                self.backbone.set_grad_checkpointing(
+                    enable, num_blocks=num_blocks, skip_last_branches=skip_last_branches
+                )
             except TypeError:
-                self.backbone.set_grad_checkpointing(enable)
-            suffix = f" ({num_blocks} blocks)" if (enable and num_blocks is not None) else ""
+                try:
+                    self.backbone.set_grad_checkpointing(enable, num_blocks=num_blocks)
+                except TypeError:
+                    self.backbone.set_grad_checkpointing(enable)
+            suffix = ""
+            if enable and num_blocks is not None:
+                suffix = f" ({num_blocks} blocks)"
+            elif enable and skip_last_branches:
+                suffix = f" (skip last {skip_last_branches} active branches)"
             print(f"✓ Gradient checkpointing {'enabled' if enable else 'disabled'}{suffix} in CombinedModelDINO backbone")
         else:
             print(f"⚠ Warning: Backbone does not support gradient checkpointing")
+
+    def set_fp8_training(self, enable=True):
+        """Enable or disable rowwise Hopper FP8 training ops in the backbone."""
+        if hasattr(self.backbone, 'set_fp8_training'):
+            self.backbone.set_fp8_training(enable)
+
+    def set_drop_path_skip_mode(self, mode="balanced"):
+        """Set packed DropPath branch-skipping mode ('balanced', 'independent', or 'off')."""
+        if hasattr(self.backbone, 'set_drop_path_skip_mode'):
+            self.backbone.set_drop_path_skip_mode(mode)
+
+    def compile_blocks(self):
+        """Apply per-branch/per-block torch.compile to the backbone."""
+        if hasattr(self.backbone, 'compile_blocks'):
+            self.backbone.compile_blocks()
+        else:
+            for _blk in self.backbone.blocks:
+                _blk.forward = torch.compile(_blk.forward, dynamic=False)
 
     def forward(self, crops, token_masks=None, mode='dino', return_bottleneck=False,
                 bottleneck_only=False):

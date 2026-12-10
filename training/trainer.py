@@ -569,12 +569,12 @@ def train_dinov2(args):
         print(f"  Modulation: {args.typicality_modulation}")
         print(f"  Warmup: {args.typicality_warmup_iters} iterations")
 
-        # Richardson two-scale bias probe (section 3.9), thinned mode only. A second, COARSE
-        # covering bank at ~2s spacing. M' = M * 2^-D (D~9.3) ~ 13 is below the class's working
-        # regime (reserve/sweep/variogram assume M in the thousands), so floor M' to 64; the coarse
-        # bank self-tunes its own (larger) s and yields p_hat_2s. beta_hat = log p_2s - log p_s is a
-        # CRUDE, measure-only bias indicator (not calibrated). Built with the same knobs but M=M'.
-        if balance_mode == 'thinned':
+        # Richardson two-scale bias probe (section 3.9), thinned mode only. Only build/run when
+        # --thin_richardson_correct or --log_richardson_bias is enabled (saves ~47 ms/step when off).
+        if balance_mode == 'thinned' and (
+            getattr(args, 'thin_richardson_correct', False)
+            or getattr(args, 'log_richardson_bias', False)
+        ):
             M_coarse = max(64, int(args.typicality_bank_size / (2.0 ** 9.3)))
             richardson_bank = _BankCls(
                 M=M_coarse,
@@ -597,7 +597,7 @@ def train_dinov2(args):
                 pool_ema=args.typicality_pool_ema,
                 radius_mult=args.typicality_radius_mult,
             ).cuda()
-            print(f"  Richardson coarse bank: M' = {M_coarse} (crude two-scale bias probe, measure-only)")
+            print(f"  Richardson coarse bank: M' = {M_coarse} (two-scale bias probe)")
     else:
         print("Typicality dampening disabled (--use_typicality_dampening=False)")
 
@@ -614,22 +614,25 @@ def train_dinov2(args):
         print(f"[fp8_scout] swapped {len(scout_linears)} student linears to ScoutFP8Linear "
               f"(teacher untouched)")
 
-    # Per-block torch.compile. Compiling backbone-as-a-whole trips a dynamo guard on the module-global
-    # attn_bias_cache in models/vision_transformer/modern_vit.py ("Duplicate tensors found"); compiling
-    # the blocks leaves the sequence-packing eager and sidesteps it entirely.
+    dp_skip_mode = getattr(args, 'drop_path_skip_mode', 'balanced')
+    if hasattr(student, 'set_drop_path_skip_mode'):
+        student.set_drop_path_skip_mode(dp_skip_mode)
+        print(f"[speed] packed DropPath branch-skipping mode: {dp_skip_mode}")
+
+    if getattr(args, 'fp8_training', False):
+        _fp8_tr_dev, _fp8_tr_cap = check_fp8_capability()
+        student.set_fp8_training(True)
+        print(f"[fp8_training] active on {_fp8_tr_dev} (capability {_fp8_tr_cap}): student backbone "
+              f"rowwise E4M3 FP8 fwd + dgrad with exact BF16 wgrad (teacher/heads untouched)")
+
+    # Per-block/per-branch torch.compile. Compiling backbone-as-a-whole trips a dynamo guard on the
+    # module-global attn_bias_cache in models/vision_transformer/modern_vit.py; compiling per block
+    # (and per branch for DropPath skipping + fused fp8_scout) leaves sequence-packing eager and
+    # produces 0 Dynamo graph breaks.
     if getattr(args, 'compile_blocks', False):
-        if keep_rule == 'v2':
-            # The v2 scout adds eval-mode (and fp8) entries on the shared TransformerBlock.forward code
-            # object. Widen the per-code-object cache so a new entry never stops compilation. Inert
-            # for every v1 run; a cache bound only, no change to numerics. (torch._dynamo is imported
-            # at module scope: an import inside this function would make `torch` a local name for the
-            # whole function and raise UnboundLocalError at its first use above.)
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 16)
-        for _blk in student.backbone.blocks:
-            _blk.forward = torch.compile(_blk.forward, dynamic=False)
-        for _blk in teacher.backbone.blocks:
-            _blk.forward = torch.compile(_blk.forward, dynamic=False)
-        print("[speed] torch.compile applied per TransformerBlock (student+teacher)")
+        student.compile_blocks()
+        teacher.compile_blocks()
+        print("[speed] torch.compile applied per TransformerBlock branch/eval/scout (student+teacher)")
 
     if utils.has_batchnorms(student):
         student = nn.SyncBatchNorm.convert_sync_batchnorm(student)
@@ -902,6 +905,10 @@ def train_dinov2(args):
     else:
         print("Starting from scratch. Fixing random seeds.")
         utils.fix_random_seeds(args.seed + utils.get_rank())
+    if hasattr(student.module.backbone, 'seed_drop_path_shared'):
+        student.module.backbone.seed_drop_path_shared(
+            (args.seed + 1_000_003 * current_iteration + 1337) % (2 ** 32)
+        )
 
     # ============ Continual mode: no schedule crossover ============
     # A run keeps the schedule it started with. The constant schedules need no resume state

@@ -190,6 +190,149 @@ def _layerscale_res_backward(ctx, dout):
 _layerscale_res_fwd_op.register_autograd(_layerscale_res_backward, setup_context=_layerscale_res_setup_ctx)
 
 
+@triton.jit
+def _layerscale_res_scaled_fwd_kernel(
+    SHORTCUT, X, GAMMA, OUT,
+    N, scale,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    mask = mask_n[:, None] & mask_d[None, :]
+    ptrs = offs_n.to(tl.int64)[:, None] * D + offs_d[None, :]
+
+    g = tl.load(GAMMA + offs_d, mask=mask_d, other=0.0).to(tl.float32) * scale
+    sc = tl.load(SHORTCUT + ptrs, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(X + ptrs, mask=mask, other=0.0).to(tl.float32)
+    out = sc + x * g[None, :]
+    tl.store(OUT + ptrs, out.to(OUT.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _layerscale_res_scaled_bwd_stage1_kernel(
+    DOUT, X, GAMMA, DX, PARTIAL_DG,
+    N, scale,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SPLIT_N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    rows_per_split = tl.cdiv(N, SPLIT_N)
+    n_start = pid_s * rows_per_split
+    n_end = tl.minimum(n_start + rows_per_split, N)
+
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    g_scaled = tl.load(GAMMA + offs_d, mask=mask_d, other=0.0).to(tl.float32) * scale
+    acc_dg = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+    n = n_start
+    while n < n_end:
+        offs_n = n + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < n_end
+        mask = mask_n[:, None] & mask_d[None, :]
+        ptrs = offs_n.to(tl.int64)[:, None] * D + offs_d[None, :]
+
+        dy = tl.load(DOUT + ptrs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(X + ptrs, mask=mask, other=0.0).to(tl.float32)
+        dx = dy * g_scaled[None, :]
+        acc_dg += tl.sum(dy * x, axis=0)
+        tl.store(DX + ptrs, dx.to(DX.dtype.element_ty), mask=mask)
+        n += BLOCK_N
+
+    tl.store(PARTIAL_DG + pid_s * D + offs_d, acc_dg * scale, mask=mask_d)
+
+
+@torch.library.custom_op("dinov2::layerscale_res_scaled_fwd", mutates_args=())
+def _layerscale_res_scaled_fwd_op(
+    shortcut: torch.Tensor,
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    N = x.numel() // D
+    sc2 = shortcut.contiguous().view(N, D)
+    x2 = x.contiguous().view(N, D)
+    g = gamma.contiguous()
+    out = torch.empty_like(sc2)
+    BLOCK_D = triton.next_power_of_2(D)
+    BLOCK_N = 8 if BLOCK_D <= 1024 else 4
+    grid = (triton.cdiv(N, BLOCK_N),)
+    _layerscale_res_scaled_fwd_kernel[grid](
+        sc2, x2, g, out, N, float(scale),
+        D=D, BLOCK_D=BLOCK_D, BLOCK_N=BLOCK_N, num_warps=4,
+    )
+    return out.view(orig_shape)
+
+
+@_layerscale_res_scaled_fwd_op.register_fake
+def _layerscale_res_scaled_fwd_fake(shortcut, x, gamma, scale):
+    return torch.empty_like(shortcut)
+
+
+@torch.library.custom_op("dinov2::layerscale_res_scaled_bwd", mutates_args=())
+def _layerscale_res_scaled_bwd_op(
+    dout: torch.Tensor,
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    N = x.numel() // D
+    dy2 = dout.contiguous().view(N, D)
+    x2 = x.contiguous().view(N, D)
+    g = gamma.contiguous()
+    dx = torch.empty_like(x2)
+    BLOCK_D = triton.next_power_of_2(D)
+    SPLIT_N = min(256, max(1, triton.cdiv(N, 16)))
+    BLOCK_N = 16 if BLOCK_D <= 1024 else 8
+    partial_dg = torch.empty((SPLIT_N, D), dtype=torch.float32, device=x.device)
+    _layerscale_res_scaled_bwd_stage1_kernel[(SPLIT_N,)](
+        dy2, x2, g, dx, partial_dg, N, float(scale),
+        D=D, BLOCK_D=BLOCK_D, SPLIT_N=SPLIT_N, BLOCK_N=BLOCK_N, num_warps=8,
+    )
+    dgamma = partial_dg.sum(dim=0).to(gamma.dtype)
+    return dx.view(orig_shape), dgamma
+
+
+@_layerscale_res_scaled_bwd_op.register_fake
+def _layerscale_res_scaled_bwd_fake(dout, x, gamma, scale):
+    return torch.empty_like(x), torch.empty_like(gamma)
+
+
+def _layerscale_res_scaled_setup_ctx(ctx, inputs, output):
+    shortcut, x, gamma, scale = inputs
+    ctx.save_for_backward(x, gamma)
+    ctx.scale = float(scale)
+
+
+def _layerscale_res_scaled_backward(ctx, dout):
+    x, gamma = ctx.saved_tensors
+    dx, dgamma = _layerscale_res_scaled_bwd_op(dout, x, gamma, ctx.scale)
+    return dout, dx, dgamma, None
+
+
+_layerscale_res_scaled_fwd_op.register_autograd(
+    _layerscale_res_scaled_backward, setup_context=_layerscale_res_scaled_setup_ctx
+)
+
+
+def fused_layerscale_residual_add_scaled(shortcut, x, gamma, scale: float):
+    """Exact drop-in for shortcut + (gamma * x) * scale (used when packed DropPath already selected this branch)."""
+    if not x.is_cuda:
+        return shortcut + (gamma * x) * scale
+    return _layerscale_res_scaled_fwd_op(shortcut, x, gamma, float(scale))
+
+
 def fused_layerscale_residual_add(shortcut, x, gamma, drop_prob: float, training: bool):
     """
     Exact drop-in for: shortcut + drop_path(gamma * x, drop_prob, training)
@@ -210,7 +353,7 @@ def fused_layerscale_residual_add(shortcut, x, gamma, drop_prob: float, training
         keep_prob = 1.0 - drop_prob
         dp_scale = torch.empty((B,), dtype=torch.float32, device=x.device).bernoulli_(keep_prob).div_(keep_prob)
     else:
-        dp_scale = torch.ones((B,), dtype=torch.float32, device=x.device)
+        return _layerscale_res_scaled_fwd_op(shortcut, x, gamma, 1.0)
     return _layerscale_res_fwd_op(shortcut, x, gamma, dp_scale)
 
 
@@ -396,8 +539,7 @@ def _fast_ln_fwd_fake(x, weight, bias, eps, out_bf16):
     )
 
 
-@torch.library.custom_op("dinov2::fast_ln_bwd", mutates_args=())
-def _fast_ln_bwd_op(
+def _fast_ln_bwd_impl(
     dy: torch.Tensor,
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -443,6 +585,18 @@ def _fast_ln_bwd_op(
     dw = p_dw.sum(dim=0).to(weight.dtype)
     db = p_db.sum(dim=0).to(weight.dtype) if has_bias else torch.empty((0,), dtype=weight.dtype, device=x.device)
     return dx.view(orig), dw, db
+
+
+@torch.library.custom_op("dinov2::fast_ln_bwd", mutates_args=())
+def _fast_ln_bwd_op(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    has_bias: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _fast_ln_bwd_impl(dy, x, weight, mean, rstd, has_bias)
 
 
 @_fast_ln_bwd_op.register_fake

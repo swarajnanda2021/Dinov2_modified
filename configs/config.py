@@ -345,6 +345,21 @@ def get_args_parser():
                              "forward/backward, the teacher, the heads, R and the cache are untouched.")
     parser.add_argument('--grad_checkpointing', default=False, type=utils.bool_flag,
                     help='Enable gradient checkpointing to reduce memory at cost of ~40% speed')
+    parser.add_argument('--grad_checkpoint_skip_last_branches', default=0, type=int,
+                    help='Selective gradient checkpointing: leave the last N active residual '
+                         'branches uncheckpointed (0 = checkpoint all active blocks).')
+    parser.add_argument('--drop_path_skip_mode', default='balanced', type=str,
+                    choices=['balanced', 'independent', 'off'],
+                    help='Packed stochastic-depth branch skipping: balanced (exact marginal & '
+                         'single-GPU joint distribution, zero cross-rank straggler skew), '
+                         'independent (per-rank i.i.d. skip), or off (legacy compute+zero).')
+    parser.add_argument('--fp8_training', default=False, type=utils.bool_flag,
+                    help='Hopper (SM89/90+) rowwise E4M3 FP8 for student backbone fwd & dgrad '
+                         'GEMMs with exact BF16 wgrad (opt-in; default False).')
+    parser.add_argument('--log_richardson_bias', default=False, type=utils.bool_flag,
+                    help='Thinned mode: build and update the measure-only coarse Richardson bank '
+                         'even when --thin_richardson_correct is False (default False to save '
+                         '~47 ms/step).')
 
     # ========== Dataset and I/O ==========
     parser.add_argument('--dataset_sources', type=str, nargs='+',
