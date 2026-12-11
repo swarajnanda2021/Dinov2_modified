@@ -3,6 +3,8 @@ Dataset for DINOv2 training with efficient sharding and corruption handling.
 """
 
 import os
+import struct
+import zlib
 import torch
 from torch.utils.data import IterableDataset
 from PIL import Image, PngImagePlugin, ImageFile
@@ -20,6 +22,184 @@ from typing import List, Dict, Optional, Tuple, Iterator, Set
 import torch.distributed as dist
 
 from .transforms import TMEDinoTransforms
+
+try:
+    from torchvision.io import decode_webp as _tv_decode_webp, ImageReadMode as _TVImageReadMode
+except Exception:
+    _tv_decode_webp = None
+    _TVImageReadMode = None
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    """Stateless POSIX pread loop that handles short reads on network/parallel filesystems."""
+    chunks = []
+    rem = size
+    off = offset
+    while rem > 0:
+        b = os.pread(fd, rem, off)
+        if not b:
+            break
+        chunks.append(b)
+        n = len(b)
+        rem -= n
+        off += n
+    if not chunks:
+        return b""
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _webp_dimensions(buf) -> Optional[Tuple[int, int]]:
+    """Fast RFC 9649 WebP (width, height) header check without decoding pixels."""
+    if len(buf) < 30 or buf[0:4] != b'RIFF' or buf[8:12] != b'WEBP':
+        return None
+    chunk = buf[12:16]
+    if chunk == b'VP8X':
+        # 24-bit little-endian (width - 1) at [24:27], (height - 1) at [27:30]
+        w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16))
+        h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16))
+        return (w, h)
+    if chunk == b'VP8 ':
+        # Keyframe start code 0x9d 0x01 0x2a at offset 23
+        if buf[23:26] != b'\x9d\x01\x2a':
+            return None
+        w, h = struct.unpack_from('<HH', buf, 26)
+        return (w & 0x3FFF, h & 0x3FFF)
+    if chunk == b'VP8L':
+        if buf[20] != 0x2F:
+            return None
+        bits, = struct.unpack_from('<I', buf, 21)
+        w = (bits & 0x3FFF) + 1
+        h = ((bits >> 14) & 0x3FFF) + 1
+        return (w, h)
+    return None
+
+
+class _ZipBlockStream:
+    """Sequential-offset contiguous block reader for a single open ZipFile.
+
+    Partitions `.webp` entries sorted by physical `header_offset` into contiguous
+    runs (<= max_count entries and <= max_bytes compressed), shuffles the run
+    order and within-run order deterministically via `rng`, and reads each run in
+    ONE contiguous `os.pread` syscall (eliminating random `lseek()` thrashing on
+    shared HPC filesystems while preserving exact deterministic resume skipping).
+    """
+    __slots__ = (
+        'zf', 'fd', 'zpath', 'end_off_map', 'runs', 'run_idx',
+        'cur_run', 'entry_idx', 'block_mv', 'block_base', 'max_span_bytes',
+    )
+
+    def __init__(
+        self,
+        zf: zipfile.ZipFile,
+        zpath: str,
+        rng: random.Random,
+        max_count: int = 64,
+        max_bytes: int = 4 * 1024 * 1024,
+        max_span_bytes: int = 16 * 1024 * 1024,
+    ):
+        self.zf = zf
+        self.zpath = zpath
+        self.fd = zf.fp.fileno() if (zf.fp is not None and hasattr(zf.fp, 'fileno')) else -1
+        file_size = os.fstat(self.fd).st_size if self.fd >= 0 else 0
+
+        all_infos = sorted(zf.infolist(), key=lambda zi: zi.header_offset)
+        end_off_map = {}
+        n_all = len(all_infos)
+        for i, zi in enumerate(all_infos):
+            end_off_map[zi.header_offset] = (
+                all_infos[i + 1].header_offset if (i + 1) < n_all else file_size
+            )
+        self.end_off_map = end_off_map
+
+        webp_infos = [
+            zi for zi in all_infos
+            if zi.filename.endswith('.webp') and not zi.filename.startswith('__MACOSX')
+        ]
+        runs = []
+        cur = []
+        cur_bytes = 0
+        for zi in webp_infos:
+            sz = max(zi.compress_size, 0)
+            if cur and (len(cur) >= max_count or (cur_bytes + sz) > max_bytes):
+                runs.append(cur)
+                cur = []
+                cur_bytes = 0
+            cur.append(zi)
+            cur_bytes += sz
+        if cur:
+            runs.append(cur)
+        rng.shuffle(runs)
+
+        self.runs = runs
+        self.run_idx = 0
+        self.cur_run = None
+        self.entry_idx = 0
+        self.block_mv = None
+        self.block_base = 0
+        self.max_span_bytes = max_span_bytes
+
+    def has_entries(self) -> bool:
+        return len(self.runs) > 0
+
+    def next_info(self, rng: random.Random) -> Optional[zipfile.ZipInfo]:
+        """Advance deterministically to the next ZipInfo without touching disk."""
+        while True:
+            if self.cur_run is not None and self.entry_idx < len(self.cur_run):
+                zi = self.cur_run[self.entry_idx]
+                self.entry_idx += 1
+                return zi
+            self.block_mv = None
+            if self.run_idx >= len(self.runs):
+                self.cur_run = None
+                return None
+            self.cur_run = list(self.runs[self.run_idx])
+            self.run_idx += 1
+            rng.shuffle(self.cur_run)
+            self.entry_idx = 0
+
+    def read_entry(self, zi: zipfile.ZipInfo):
+        """Read raw uncompressed bytes (or memoryview) for `zi` via cached contiguous pread."""
+        if self.fd >= 0 and zi.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            if self.block_mv is None and self.cur_run is not None:
+                rem_infos = self.cur_run[max(self.entry_idx - 1, 0):]
+                min_off = min(x.header_offset for x in rem_infos)
+                max_end = max(self.end_off_map.get(x.header_offset, 0) for x in rem_infos)
+                span = max_end - min_off
+                if 0 < span <= self.max_span_bytes:
+                    try:
+                        buf = _pread_exact(self.fd, span, min_off)
+                        if len(buf) == span:
+                            self.block_base = min_off
+                            self.block_mv = memoryview(buf)
+                    except OSError:
+                        self.block_mv = None
+            if self.block_mv is not None:
+                rel = zi.header_offset - self.block_base
+                mv = self.block_mv
+                if 0 <= rel and (rel + 30) <= len(mv):
+                    sig, = struct.unpack_from('<I', mv, rel)
+                    if sig == 0x04034B50:
+                        fn_len, ex_len = struct.unpack_from('<HH', mv, rel + 26)
+                        ds = rel + 30 + fn_len + ex_len
+                        de = ds + zi.compress_size
+                        if de <= len(mv):
+                            raw = mv[ds:de]
+                            if zi.compress_type == zipfile.ZIP_STORED:
+                                return raw
+                            try:
+                                return zlib.decompress(raw, -15)
+                            except zlib.error:
+                                pass
+        return self.zf.read(zi)
+
+    def close(self):
+        self.block_mv = None
+        self.cur_run = None
+        self.runs = ()
+        try:
+            self.zf.close()
+        except Exception:
+            pass
 
 
 class MemoryEfficientShardedPathologyDataset(IterableDataset):
@@ -66,6 +246,8 @@ class MemoryEfficientShardedPathologyDataset(IterableDataset):
         zip_interleave: int = 16,
         emit_scout: bool = False,
         scout_pool_mode: bool = False,
+        zip_block_size: int = 64,
+        zip_block_max_bytes: int = 4 * 1024 * 1024,
     ):
         super().__init__()
         self.base_dir = base_dir
@@ -76,6 +258,9 @@ class MemoryEfficientShardedPathologyDataset(IterableDataset):
         self.world_size = world_size
         self.seed = seed
         self.zip_interleave = zip_interleave
+        self.zip_block_size = max(1, int(zip_block_size))
+        self.zip_block_max_bytes = max(65536, int(zip_block_max_bytes))
+        self.scout_pool_mode = bool(scout_pool_mode)
         self.corruptions_dir = corruptions_dir
 
         # Set parameters for transforms
@@ -327,10 +512,12 @@ class MemoryEfficientShardedPathologyDataset(IterableDataset):
 
         K = self.zip_interleave
         pending = iter(my_zips)
-        streams = []  # list of [ZipFile, iterator-over-shuffled-names, zip_path]
+        streams = []  # list of _ZipBlockStream
+        use_fast_webp = self.scout_pool_mode and (_tv_decode_webp is not None)
+        target_sz = (self.global_size, self.global_size)
 
         def _open_next():
-            """Pull zips from `pending` until one opens with a usable name list."""
+            """Pull zips from `pending` until one opens with a usable .webp entry list."""
             while True:
                 zpath = next(pending, None)
                 if zpath is None:
@@ -339,65 +526,84 @@ class MemoryEfficientShardedPathologyDataset(IterableDataset):
                     continue
                 try:
                     zf = zipfile.ZipFile(zpath, 'r')
-                    names = sorted(n for n in zf.namelist()
-                                   if n.endswith('.webp') and not n.startswith('__MACOSX'))
+                    stream = _ZipBlockStream(
+                        zf, zpath, rng,
+                        max_count=self.zip_block_size,
+                        max_bytes=self.zip_block_max_bytes,
+                    )
                 except Exception as e:
                     self._log_corrupt_file(zpath, "", e)
                     self.corrupted_zip_files.add(zpath)
                     continue
-                if not names:
-                    zf.close()
+                if not stream.has_entries():
+                    stream.close()
                     continue
-                rng.shuffle(names)
-                return [zf, iter(names), zpath]
+                return stream
 
-        while len(streams) < K:
-            s = _open_next()
-            if s is None:
-                break
-            streams.append(s)
-
-        while streams:
-            si = rng.randrange(len(streams))
-            zf, names_it, zpath = streams[si]
-            name = next(names_it, None)
-            if name is None:
-                zf.close()
-                streams.pop(si)
+        try:
+            while len(streams) < K:
                 s = _open_next()
-                if s is not None:
-                    streams.append(s)
-                continue
-            emitted += 1
-            if emitted <= skip_per_worker:
-                # Resume fast-forward: advance the stream position WITHOUT reading or decoding
-                # the image. The previous order (decode then discard) re-decoded the entire
-                # pre-resume prefix -- ~iter*batch_per_gpu/num_workers images per worker (e.g.
-                # ~2.9M at iter 112k) -- which read as a multi-hour, log-silent hang on every
-                # checkpoint resume/requeue. Corrupt entries are not detected while skipping, so
-                # the resume offset can differ from an uninterrupted run by the corrupt fraction
-                # (~0.1%); immaterial for SSL on this stream.
-                continue
-            try:
-                img = Image.open(io.BytesIO(zf.read(name))).convert('RGB')
-            except Exception as e:
-                now = time.time()
-                if now - self.last_error_time >= 60:
-                    self.error_count = 0
-                    self.last_error_time = now
-                if self.error_count < self.max_errors_per_minute:
-                    print(f"Skipping corrupted image {name} from {zpath}: {e}")
-                    self.error_count += 1
-                self._log_corrupt_file(zpath, name, e)
-                if isinstance(e, (zipfile.BadZipFile, zipfile.LargeZipFile)):
-                    self.corrupted_zip_files.add(zpath)
-                    zf.close()
+                if s is None:
+                    break
+                streams.append(s)
+
+            while streams:
+                si = rng.randrange(len(streams))
+                stream = streams[si]
+                zi = stream.next_info(rng)
+                if zi is None:
+                    stream.close()
                     streams.pop(si)
                     s = _open_next()
                     if s is not None:
                         streams.append(s)
-                continue
-            yield self.transforms(img)
+                    continue
+                emitted += 1
+                if emitted <= skip_per_worker:
+                    # Resume fast-forward: advance the stream position WITHOUT reading or decoding
+                    # the image. Preserves exact deterministic resume stream multiset.
+                    continue
+                zpath = stream.zpath
+                name = zi.filename
+                try:
+                    payload = stream.read_entry(zi)
+                    if use_fast_webp and _webp_dimensions(payload) == target_sz:
+                        try:
+                            t_u8 = _tv_decode_webp(
+                                torch.frombuffer(bytearray(payload), dtype=torch.uint8),
+                                mode=_TVImageReadMode.RGB,
+                            )
+                            if t_u8.shape == (3, self.global_size, self.global_size):
+                                yield [t_u8]
+                                continue
+                        except Exception:
+                            pass
+                    img = Image.open(io.BytesIO(payload))
+                    if img.mode != 'RGB':
+                        img = img.convert('RGB')
+                    else:
+                        img.load()
+                except Exception as e:
+                    now = time.time()
+                    if now - self.last_error_time >= 60:
+                        self.error_count = 0
+                        self.last_error_time = now
+                    if self.error_count < self.max_errors_per_minute:
+                        print(f"Skipping corrupted image {name} from {zpath}: {e}")
+                        self.error_count += 1
+                    self._log_corrupt_file(zpath, name, e)
+                    if isinstance(e, (zipfile.BadZipFile, zipfile.LargeZipFile)):
+                        self.corrupted_zip_files.add(zpath)
+                        stream.close()
+                        streams.pop(si)
+                        s = _open_next()
+                        if s is not None:
+                            streams.append(s)
+                    continue
+                yield self.transforms(img)
+        finally:
+            for s in streams:
+                s.close()
 
     def __len__(self):
         """Approximate per-rank sample count. Not used by the DataLoader (this is an

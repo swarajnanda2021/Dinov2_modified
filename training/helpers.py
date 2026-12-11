@@ -494,14 +494,21 @@ def save_iteration_masks_efficient(
 
 def worker_init_fn(worker_id):
     """
-    Initialize worker with proper random seeding.
+    Initialize worker with proper random seeding and single-threaded intra-op pools
+    so forked DataLoader workers never oversubscribe CPU cores (OMP_NUM_THREADS=8 x 10-20 workers).
 
     Args:
         worker_id: Worker ID
     """
+    import os
     import numpy as np
     import torch
     from torch.utils.data import get_worker_info
+
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
 
     worker_info = get_worker_info()
     dataset = worker_info.dataset

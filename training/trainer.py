@@ -397,6 +397,8 @@ def train_dinov2(args):
             'index_file': index_file
         })
 
+    _scout_pool_mode = (getattr(args, 'balance_mode', 'weighted') == 'thinned'
+                        or getattr(args, 'use_gpu_augmentation', False))
     trainset = ProportionalMultiDatasetWrapper(
         dataset_configs=dataset_configs,
         batch_size_per_gpu=args.batch_size_per_gpu,
@@ -416,19 +418,22 @@ def train_dinov2(args):
         # GPU-augments (kornia) ONLY the thinned survivors, so the 5/6 of the over-drawn pool that gets
         # discarded costs no augmentation. weighted/off keep the full CPU crop pipeline -> byte-identical.
         emit_scout=False,
-        scout_pool_mode=(getattr(args, 'balance_mode', 'weighted') == 'thinned'
-                         or getattr(args, 'use_gpu_augmentation', False)),
+        scout_pool_mode=_scout_pool_mode,
     )
 
-    train_loader = torch.utils.data.DataLoader(
-        trainset,
+    _pf_arg = int(getattr(args, 'prefetch_factor', 0))
+    _pf = _pf_arg if _pf_arg > 0 else (4 if _scout_pool_mode else 2)
+    _loader_kwargs = dict(
         batch_size=args.batch_size_per_gpu,
         num_workers=args.num_workers,
         drop_last=True,
         pin_memory=True,
-        persistent_workers=True,
-        worker_init_fn=worker_init_fn
+        worker_init_fn=worker_init_fn,
     )
+    if args.num_workers > 0:
+        _loader_kwargs['persistent_workers'] = True
+        _loader_kwargs['prefetch_factor'] = _pf
+    train_loader = torch.utils.data.DataLoader(trainset, **_loader_kwargs)
 
     # ============ Initialize models ============
     # Layerscale schedule resolution. Defaults to 'uniform' with
@@ -1074,19 +1079,52 @@ def train_dinov2(args):
                 del so, _sc                                                   # free patch tokens + input
         return torch.cat(sig_chunks, dim=0)                                   # [pool_n, K'], pool order
 
+    def _bank_from_signatures(s_local, cur_iter):
+        """All-gather local [pool_n, K'] signatures, update primary (+ optional Richardson) bank,
+        and return (p_hat_local, p_hat_gathered, mean|beta_hat|)."""
+        sg = _all_gather_signatures(s_local)
+        bo = typicality_bank.score_and_update(sg, cur_iter)
+        if bo['ready'] and cur_iter % 2000 == 0:
+            _assert_bank_synced(typicality_bank.sync_fingerprint(), tag=f"@it{cur_iter}(scout)")
+        co = richardson_bank.score_and_update(sg, cur_iter) if richardson_bank is not None else {}
+        pg = bo.get('p_hat')
+        bias = None
+        if pg is not None and co.get('p_hat') is not None:
+            us = torch.log(pg + 1e-8); u2 = torch.log(co['p_hat'] + 1e-8)
+            bias = float((u2 - us).abs().mean().item())
+            if args.thin_richardson_correct:
+                pg = torch.exp(2.0 * us - u2)
+        nrows = s_local.shape[0]
+        return (_local_rows(pg, nrows) if pg is not None else None), pg, bias
+
+    def _gather_survivors_from_chunks(chunks, keep_idx):
+        """Gather N survivor tiles from a list of [N, C, H, W] pinned CPU uint8 chunks
+        without concatenating the whole over-drawn pool (~38 MB vs ~770 MB at f=20)."""
+        idx_cpu = keep_idx.detach().cpu()
+        if len(chunks) == 1:
+            return chunks[0][idx_cpu]
+        n_chunk = chunks[0].shape[0]
+        out = torch.empty(
+            (idx_cpu.numel(), *chunks[0].shape[1:]),
+            dtype=chunks[0].dtype,
+            pin_memory=torch.cuda.is_available(),
+        )
+        chunk_ids = idx_cpu // n_chunk
+        local_ids = idx_cpu % n_chunk
+        for c_id in chunk_ids.unique().tolist():
+            mask = (chunk_ids == c_id)
+            out[mask] = chunks[c_id][local_ids[mask]]
+        return out
+
     def _scout_and_bank(scout_crop, cur_iter):
         """Thinned mode: forward the unaugmented scout crop no-grad, update the PRIMARY and the
         coarse Richardson banks on the all-gathered scout signatures (the only bank updates), and
         return (p_hat_local, p_hat_gathered, mean|beta_hat|). p_hat is debiased to u*=2u_s-u_2s
         only when --thin_richardson_correct (default off)."""
         with torch.no_grad():
-            # bottleneck_only: the scout consumes so['bottleneck'] and nothing else, so skip the
-            # out_dim prototype layer over the whole over-drawn pool. Bottleneck is bit-identical.
-            # (Measured: this saves ~0 ms -- the skipped GEMM is tiny -- but it avoids materializing a
-            # [pool, out_dim] fp32 activation, ~400 MB at pool=1536/out_dim=65536.)
             if _keep_v2:
                 # v2: scout_crop is the RAW uint8 pool (CPU); chunked eval-mode forward.
-                sg = _all_gather_signatures(_scout_signatures_v2(scout_crop))
+                s_local = _scout_signatures_v2(scout_crop)
             else:
                 # v1: unchanged single whole-pool forward on the normalized pool.
                 _sc = scout_crop.cuda(non_blocking=True)
@@ -1095,21 +1133,8 @@ def train_dinov2(args):
                         so = student([_sc], token_masks=[None], mode='dino', bottleneck_only=True)
                 else:
                     so = student([_sc], token_masks=[None], mode='dino', bottleneck_only=True)
-                sg = _all_gather_signatures(
-                    repr_protos.compute_signatures(so['bottleneck'].detach()).detach())
-            bo = typicality_bank.score_and_update(sg, cur_iter)
-            if bo['ready'] and cur_iter % 2000 == 0:
-                _assert_bank_synced(typicality_bank.sync_fingerprint(), tag=f"@it{cur_iter}(scout)")
-            co = richardson_bank.score_and_update(sg, cur_iter) if richardson_bank is not None else {}
-            pg = bo.get('p_hat')
-            bias = None
-            if pg is not None and co.get('p_hat') is not None:
-                us = torch.log(pg + 1e-8); u2 = torch.log(co['p_hat'] + 1e-8)
-                bias = float((u2 - us).abs().mean().item())
-                if args.thin_richardson_correct:
-                    pg = torch.exp(2.0 * us - u2)
-            nrows = scout_crop.shape[0]
-            return (_local_rows(pg, nrows) if pg is not None else None), pg, bias
+                s_local = repr_protos.compute_signatures(so['bottleneck'].detach()).detach()
+            return _bank_from_signatures(s_local, cur_iter)
 
     if utils.is_main_process():
         print(f"Starting training at iteration {current_iteration}")
@@ -1206,20 +1231,51 @@ def train_dinov2(args):
                     _n_next = thin_n_draws_cur                             # next pool size; updated below
                 else:
                     n_draws = max(1, math.ceil(args.thin_oversample_factor))
-                pool_batches = []; _stop = False
-                for _ in range(n_draws):
-                    b, _stop = _draw_one()
+                _stop = False
+                if _keep_v2:
+                    # Streamed chunked scout: overlap DataLoader draws with GPU fp8_scout, keep
+                    # pinned CPU memory intact, and avoid copying 770 MB into a contiguous pool_raw.
+                    pool_chunks = []
+                    sig_chunks = []
+                    _use_bf16_sc = bool(getattr(args, 'scout_amp_bf16', False)) or fp8_active
+                    with torch.no_grad(), _scout_contexts():
+                        for _ in range(n_draws):
+                            b, _stop = _draw_one()
+                            if _stop:
+                                break
+                            chunk_u8 = b[0]                                # [N,3,224,224] pinned CPU uint8
+                            pool_chunks.append(chunk_u8)
+                            _sc = _normalize_raw(chunk_u8)                 # async pinned H2D -> GPU
+                            if _use_bf16_sc:
+                                with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                                    so = student([_sc], token_masks=[None], mode='dino', bottleneck_only=True)
+                            else:
+                                so = student([_sc], token_masks=[None], mode='dino', bottleneck_only=True)
+                            sig_chunks.append(repr_protos.compute_signatures(
+                                so['bottleneck'].detach().float()).detach())
+                            del so, _sc
                     if _stop:
+                        print(f"Reached maximum passes ({max_passes}). Stopping.")
                         break
-                    pool_batches.append(b)
-                if _stop:
-                    print(f"Reached maximum passes ({max_passes}). Stopping.")
-                    break
-                pool_raw = torch.cat([pb[0] for pb in pool_batches], dim=0)   # [pool_n,3,224,224] uint8
-                p_local, p_gathered, bias = _scout_and_bank(pool_raw if _keep_v2 else _normalize_raw(pool_raw),
-                                                            current_iteration)
+                    with torch.no_grad():
+                        p_local, p_gathered, bias = _bank_from_signatures(
+                            torch.cat(sig_chunks, dim=0), current_iteration)
+                    del sig_chunks
+                    pool_n = sum(c.shape[0] for c in pool_chunks)
+                else:
+                    pool_batches = []
+                    for _ in range(n_draws):
+                        b, _stop = _draw_one()
+                        if _stop:
+                            break
+                        pool_batches.append(b)
+                    if _stop:
+                        print(f"Reached maximum passes ({max_passes}). Stopping.")
+                        break
+                    pool_raw = torch.cat([pb[0] for pb in pool_batches], dim=0)   # [pool_n,3,224,224] uint8
+                    p_local, p_gathered, bias = _scout_and_bank(_normalize_raw(pool_raw), current_iteration)
+                    pool_n = pool_raw.shape[0]
                 thin_bias_val = bias
-                pool_n = pool_raw.shape[0]
                 thin_seen_val = pool_n
                 if p_local is None:
                     # defensive: the gate requires a matured bank, so this should not happen post-gate.
@@ -1292,7 +1348,10 @@ def train_dinov2(args):
                     # Called on every rank on every gate-open step, outside the p_local branches.
                     thin_n_draws_cur = _sync_n_draws(
                         _n_next, check=(current_iteration % 2000 == 0), tag=f"@it{current_iteration}")
-                survivor_raw = pool_raw[keep_idx.detach().to(pool_raw.device)]   # [N,3,224,224] uint8
+                    survivor_raw = _gather_survivors_from_chunks(pool_chunks, keep_idx)
+                    del pool_chunks
+                else:
+                    survivor_raw = pool_raw[keep_idx.detach().to(pool_raw.device)]   # [N,3,224,224] uint8
             # GPU-augment the committed survivors: raw uint8 -> [g1, g2, l1..lL] normalized, on GPU.
             batch_data = gpu_augment(survivor_raw.to('cuda', non_blocking=True))
         # thin_active: 1 as soon as the gate is open (analytic w_max -> no calibration window).

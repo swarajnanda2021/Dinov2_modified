@@ -287,6 +287,25 @@ _LIB = None
 _TRIED = False
 
 
+def _find_cxx():
+    """Find a working C++ compiler from $CXX or PATH."""
+    import shutil
+    cands = []
+    env_cxx = os.environ.get("CXX")
+    if env_cxx:
+        cands.append(env_cxx)
+    cands.extend(["g++", "c++", "x86_64-conda-linux-gnu-g++", "clang++", "/usr/bin/g++", "/usr/bin/c++"])
+    for c in cands:
+        p = shutil.which(c) if os.sep not in c else (c if os.path.isfile(c) and os.access(c, os.X_OK) else None)
+        if p:
+            return p
+    return None
+
+
+def _is_rank0():
+    return os.environ.get("RANK", os.environ.get("SLURM_PROCID", "0")) == "0"
+
+
 def get_bank_update_fn():
     """Return ctypes callable `bank_update_chunk` or None if compilation fails."""
     global _LIB, _TRIED
@@ -299,19 +318,29 @@ def get_bank_update_fn():
         os.makedirs(cache_dir, exist_ok=True)
         so_path = os.path.join(cache_dir, f"fast_bank_{h}.so")
         if not os.path.exists(so_path):
+            cxx = _find_cxx()
+            if cxx is None:
+                if _is_rank0():
+                    print("[FastCountedCoverageBank] WARNING: no C++ compiler ($CXX/g++/c++/clang++) found "
+                          "on PATH; falling back to slow Python loop. Load gcc (`module load gcc`) or set CXX.",
+                          flush=True)
+                return None
             pid = os.getpid()
             src_tmp = os.path.join(cache_dir, f"fast_bank_{h}_{pid}.cpp")
             so_tmp = os.path.join(cache_dir, f"fast_bank_{h}_{pid}.so")
             with open(src_tmp, "w", encoding="utf-8") as f:
                 f.write(_CPP_SRC)
             # Strict IEEE-754 (-O3 without -ffast-math) preserves exact bit-identity
-            cmd = ["g++", "-O3", "-march=native", "-shared", "-fPIC", src_tmp, "-o", so_tmp]
+            cmd = [cxx, "-O3", "-march=native", "-shared", "-fPIC", src_tmp, "-o", so_tmp]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             try:
                 os.remove(src_tmp)
             except OSError:
                 pass
             if r.returncode != 0:
+                if _is_rank0():
+                    print(f"[FastCountedCoverageBank] WARNING: C++ compile failed ({cxx}, rc={r.returncode}): "
+                          f"{(r.stderr or '').strip()[:300]}; falling back to Python loop.", flush=True)
                 return None
             os.replace(so_tmp, so_path)
         lib = ctypes.CDLL(so_path)
@@ -339,6 +368,11 @@ def get_bank_update_fn():
         ]
         fn.restype = c_i64
         _LIB = fn
-    except Exception:
+        if _is_rank0():
+            print(f"[FastCountedCoverageBank] C++ fast path active ({so_path})", flush=True)
+    except Exception as e:
+        if _is_rank0():
+            print(f"[FastCountedCoverageBank] WARNING: C++ fast path load error ({e}); falling back to Python loop.",
+                  flush=True)
         _LIB = None
     return _LIB

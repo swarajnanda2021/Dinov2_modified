@@ -254,7 +254,9 @@ class TMEDinoTransforms(object):
             # Thinned GPU-augment path: return ONLY the raw resized uint8 tile. The trainer derives
             # the scout (normalize) for the bank and GPU-augments the survivors. Cheap: no crop
             # generation, no photometric ops -- the 5/6 discarded by thinning cost nothing here.
-            return [self.pil_to_uint8(self.raw_resize(x))]
+            if x.size != (self.global_size, self.global_size):
+                x = self.raw_resize(x)
+            return [self.pil_to_uint8(x)]
 
         crops = []
 

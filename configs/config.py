@@ -360,6 +360,9 @@ def get_args_parser():
                     help='Thinned mode: build and update the measure-only coarse Richardson bank '
                          'even when --thin_richardson_correct is False (default False to save '
                          '~47 ms/step).')
+    parser.add_argument('--prefetch_factor', default=0, type=int,
+                    help='DataLoader prefetch_factor per worker (0 = auto: 4 in scout_pool_mode '
+                         'for high-f bursts, 2 otherwise).')
 
     # ========== Dataset and I/O ==========
     parser.add_argument('--dataset_sources', type=str, nargs='+',
