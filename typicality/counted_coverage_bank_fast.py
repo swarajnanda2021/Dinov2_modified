@@ -196,6 +196,8 @@ class FastCountedCoverageBank(CountedCoverageBank):
     # rows of the gathered batch processed per GPU round-trip.
     # Set to None to fall back to the base-class implementation.
     _fast_chunk = 1024
+    # rows of the gathered batch processed per _counted_readout chunk (OOM guard at high M, f).
+    _readout_chunk = 1024
     # candidates processed per GPU round-trip inside _seed_on_miss.
     # Set to None to fall back to the base-class implementation.
     # NOTE: on a *CPU* device the base _seed_on_miss can be faster (its
@@ -209,11 +211,21 @@ class FastCountedCoverageBank(CountedCoverageBank):
         """Identical to CountedCoverageBank._counted_readout, using fast tiled _l1."""
         ne = self._ne()
         bank = self.est_b[:ne]
-        D = _l1(s_global, bank)                                           # [B, ne]
         R_rad = (self.radius_mult * self.s).clamp(min=self.eps)
         lam = self.est_S[:ne] / (self.est_E[:ne] + self.eps)
-        Kw = self._triweight(D / R_rad)
-        p_hat = (Kw * lam[None, :]).sum(dim=1)
+        B = int(s_global.shape[0])
+        ch = self._readout_chunk
+        if ch is None or B <= ch:
+            D = _l1(s_global, bank)                                       # [B, ne]
+            Kw = self._triweight(D / R_rad)
+            p_hat = (Kw * lam[None, :]).sum(dim=1)
+        else:
+            p_hat = s_global.new_empty(B, dtype=lam.dtype)
+            for s0 in range(0, B, ch):
+                s1 = min(s0 + ch, B)
+                D = _l1(s_global[s0:s1], bank)                            # [chunk, ne]
+                Kw = self._triweight(D / R_rad)
+                p_hat[s0:s1] = (Kw * lam[None, :]).sum(dim=1)
         med = torch.median(p_hat)
         if int(self.p_ref_init.item()) == 0:
             init = med if float(med.item()) > 0.0 else p_hat.mean()

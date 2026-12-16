@@ -254,12 +254,12 @@ class CountedCoverageBank(nn.Module):
         offs = torch.arange(1, n_off + 1, device=b.device)
         ii = base.repeat(n_off)
         jj = ((base.unsqueeze(0) + offs.unsqueeze(1)) % m).reshape(-1)
+        P = 30000
+        if ii.numel() > P:
+            sel = torch.linspace(0, ii.numel() - 1, P, device=b.device).round().long()
+            ii = ii[sel]; jj = jj[sel]
         r = (bm[ii] - bm[jj]).abs().sum(dim=1)                          # L1 separations
         g = 0.5 * (lm[ii] - lm[jj]) ** 2                               # semivariance contributions
-        P = 30000
-        if r.numel() > P:
-            sel = torch.linspace(0, r.numel() - 1, P, device=b.device).round().long()
-            r = r[sel]; g = g[sel]
         r_hi = float(torch.quantile(r, 0.9).item())
         if r_hi <= self.eps:
             return
@@ -365,11 +365,21 @@ class CountedCoverageBank(nn.Module):
         cancels the local scale). Also updates p_ref, the reference scale for the weight."""
         ne = self._ne()
         bank = self.est_b[:ne]
-        D = torch.cdist(s_global, bank, p=1)                              # [B, ne]
         R_rad = (self.radius_mult * self.s).clamp(min=self.eps)          # fixed radius (guard s=0)
         lam = self.est_S[:ne] / (self.est_E[:ne] + self.eps)              # [ne] hit-rate
-        Kw = self._triweight(D / R_rad)                                   # [B, ne], zero beyond R_rad
-        p_hat = (Kw * lam[None, :]).sum(dim=1)                            # [B]
+        B = int(s_global.shape[0])
+        ch = 1024
+        if B <= ch:
+            D = torch.cdist(s_global, bank, p=1)                          # [B, ne]
+            Kw = self._triweight(D / R_rad)                               # [B, ne], zero beyond R_rad
+            p_hat = (Kw * lam[None, :]).sum(dim=1)                        # [B]
+        else:
+            p_hat = s_global.new_empty(B, dtype=lam.dtype)
+            for s0 in range(0, B, ch):
+                s1 = min(s0 + ch, B)
+                D = torch.cdist(s_global[s0:s1], bank, p=1)               # [chunk, ne]
+                Kw = self._triweight(D / R_rad)
+                p_hat[s0:s1] = (Kw * lam[None, :]).sum(dim=1)
         # p_ref: slow EMA of the batch-median density (section 3.5). The bank already runs on the
         # all-gathered batch, so this update is identical on every rank by construction -- no
         # collective. Init from the first matured batch's median (never 0 -> c=0 -> weight blows
